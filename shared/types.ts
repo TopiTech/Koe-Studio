@@ -114,5 +114,122 @@ export interface GenerateTtsRequest {
 export interface ApiHealthResponse {
   ok: boolean;
   hasApiKey: boolean;
+  hasFfmpeg?: boolean;
   models: TtsModelOption[];
+}
+
+export type DatasetFormatId = 'sbv2' | 'gpt-sovits' | 'piper' | 'coeiroink' | 'rvc';
+
+export type CorpusPresetId =
+  | 'ita-sample-20'
+  | 'ita-emotion-100'
+  | 'ita-recitation-324'
+  | 'ita-all-424'
+  | 'custom';
+
+export type UtteranceStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export type QualityFlag = 'too_short' | 'too_long' | 'near_silent' | 'clipping';
+
+export type DatasetJobStatus =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface CorpusEntry {
+  id: string;
+  subset: 'emotion' | 'recitation' | 'custom';
+  text: string;
+  kana?: string;
+}
+
+export interface DatasetUtterance {
+  id: string;
+  subset: 'emotion' | 'recitation' | 'custom';
+  text: string;
+  kana?: string;
+  status: UtteranceStatus;
+  attempts: number;
+  durationSec?: number;
+  rmsDb?: number;
+  peakDb?: number;
+  clippingRatio?: number;
+  flags: QualityFlag[];
+  error?: string;
+  latencyMs?: number;
+  updatedAt?: string;
+}
+
+export interface DatasetPresetSnapshot {
+  id: string;
+  name: string;
+  model: string;
+  mode: SpeakerMode;
+  voiceName: string;
+  temperature: number;
+  useTemperature: boolean;
+  controls: VoiceControls;
+  useManualStyleOverride: boolean;
+  manualStyleOverride: string;
+  compiledStyle: string;
+}
+
+export interface DatasetJobOptions {
+  speakerSlug: string;
+  formats: DatasetFormatId[];
+  corpusPreset: CorpusPresetId;
+  appendCustomToCorpus?: boolean;
+  temperatureOverride?: number | null;
+  concurrency: number;
+  minIntervalMs: number;
+  sbv2SampleRate: 24000 | 44100;
+  rvcSampleRate: 24000 | 40000 | 48000;
+  maxQualityRetries: number;
+}
+
+export interface DatasetJobStats {
+  total: number;
+  done: number;
+  failed: number;
+  pending: number;
+  running: number;
+  flagged: number;
+  totalDurationSec: number;
+  avgLatencyMs: number;
+  etaSec: number | null;
+}
+
+export interface DatasetJobSummary {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  status: DatasetJobStatus;
+  pauseReason?: string;
+  lastError?: string;
+  preset: DatasetPresetSnapshot;
+  options: DatasetJobOptions;
+  stats: DatasetJobStats;
+}
+
+export interface DatasetJobDetail extends DatasetJobSummary {
+  utterances: DatasetUtterance[];
+}
+
+export interface CreateDatasetJobRequest {
+  presetId: string;
+  speakerSlug?: string;
+  formats: DatasetFormatId[];
+  corpusPreset: CorpusPresetId;
+  customText?: string;
+  appendCustomToCorpus?: boolean;
+  temperatureOverride?: number | null;
+  concurrency?: number;
+  minIntervalMs?: number;
+  sbv2SampleRate?: 24000 | 44100;
+  rvcSampleRate?: 24000 | 40000 | 48000;
 }

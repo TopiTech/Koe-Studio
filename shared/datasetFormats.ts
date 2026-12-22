@@ -1,0 +1,327 @@
+import type {
+  DatasetFormatId,
+  DatasetJobDetail,
+  DatasetJobSummary,
+  DatasetUtterance,
+} from './types';
+
+export interface DatasetFormatOption {
+  id: DatasetFormatId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  outputHint: string;
+  requiresFfmpeg: boolean;
+}
+
+export const DATASET_FORMAT_CATALOG: DatasetFormatOption[] = [
+  {
+    id: 'sbv2',
+    label: 'Style-Bert-VITS2',
+    shortLabel: 'SBV2',
+    description: 'Data/<speaker>/raw/ + esd.list (raw/id.wav|speaker|JP|text)',
+    outputHint: '24kHz / 44.1kHz',
+    requiresFfmpeg: false,
+  },
+  {
+    id: 'gpt-sovits',
+    label: 'GPT-SoVITS',
+    shortLabel: 'GPT-SoVITS',
+    description: 'wavs/ + train.list + 絶対パス置換用スクリプト (rewrite_paths.py)',
+    outputHint: '24kHz',
+    requiresFfmpeg: false,
+  },
+  {
+    id: 'piper',
+    label: 'Piper / LJSpeech',
+    shortLabel: 'Piper',
+    description: 'wavs/ + metadata.csv (2列) & metadata_ljspeech3.csv (3列)',
+    outputHint: '22050Hz 必須',
+    requiresFfmpeg: true,
+  },
+  {
+    id: 'coeiroink',
+    label: 'MYCOEIROINK / COEIROINK',
+    shortLabel: 'COEIROINK',
+    description: 'wavs/ + transcripts_utf8.txt (id:text)',
+    outputHint: '44100Hz 必須',
+    requiresFfmpeg: true,
+  },
+  {
+    id: 'rvc',
+    label: 'RVC',
+    shortLabel: 'RVC',
+    description: '個別クリップ clips/ + 0.3秒無音で結合した長尺WAV',
+    outputHint: '24k / 40k / 48kHz',
+    requiresFfmpeg: false,
+  },
+];
+
+export const DEFAULT_DATASET_FORMATS: DatasetFormatId[] = ['sbv2', 'gpt-sovits', 'piper'];
+
+export const DATASET_FORMAT_IDS: readonly DatasetFormatId[] = DATASET_FORMAT_CATALOG.map(
+  (f) => f.id
+);
+
+export function isValidDatasetFormatId(value: string): value is DatasetFormatId {
+  return (DATASET_FORMAT_IDS as readonly string[]).includes(value);
+}
+
+export function sanitizeSpeakerSlug(input: string, fallback = 'speaker'): string {
+  const clean = (raw: string) =>
+    raw
+      .normalize('NFKC')
+      .replace(/[^A-Za-z0-9_-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[_-]+|[_-]+$/g, '')
+      .slice(0, 40)
+      .replace(/[_-]+$/g, '');
+
+  const primary = clean(input || '');
+  if (primary) return primary;
+  const secondary = clean(fallback || '');
+  return secondary || 'speaker';
+}
+
+export function sanitizeListText(text: string): string {
+  return text
+    .replace(/\r\n|\r|\n|\t/g, ' ')
+    .replace(/\|/g, '｜')
+    .trim();
+}
+
+export function buildSbv2EsdList(
+  utterances: DatasetUtterance[],
+  speakerSlug: string
+): string {
+  const slug = sanitizeSpeakerSlug(speakerSlug);
+  const lines = utterances.map((u) => `raw/${u.id}.wav|${slug}|JP|${sanitizeListText(u.text)}`);
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildGptSovitsTrainList(
+  utterances: DatasetUtterance[],
+  speakerSlug: string
+): string {
+  const slug = sanitizeSpeakerSlug(speakerSlug);
+  const lines = utterances.map((u) => `wavs/${u.id}.wav|${slug}|ja|${sanitizeListText(u.text)}`);
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildGptSovitsRewriteScript(speakerSlug: string): string {
+  const slug = sanitizeSpeakerSlug(speakerSlug);
+  return `#!/usr/bin/env python3
+"""
+Rewrite relative wavs/... paths in train.list to absolute paths for GPT-SoVITS.
+Usage:
+  python rewrite_paths.py [base_dir]
+If base_dir is omitted, the directory containing this script is used.
+Output: train_abs.list (UTF-8, LF)
+"""
+from pathlib import Path
+import sys
+
+script_dir = Path(__file__).resolve().parent
+base_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else script_dir
+src = script_dir / "train.list"
+dst = script_dir / "train_abs.list"
+
+lines = []
+for raw in src.read_text(encoding="utf-8").splitlines():
+    if not raw.strip():
+        continue
+    parts = raw.split("|", 3)
+    if len(parts) != 4:
+        continue
+    rel_path, speaker, lang, text = parts
+    abs_wav = (base_dir / rel_path).as_posix()
+    lines.append(f"{abs_wav}|{speaker}|{lang}|{text}")
+
+dst.write_text("\\n".join(lines) + "\\n", encoding="utf-8", newline="\\n")
+print(f"Wrote {len(lines)} lines for speaker '${slug}' -> {dst}")
+`;
+}
+
+export function buildPiperMetadataCsv(utterances: DatasetUtterance[]): string {
+  const lines = utterances.map((u) => `${u.id}|${sanitizeListText(u.text)}`);
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildLjspeech3MetadataCsv(utterances: DatasetUtterance[]): string {
+  const lines = utterances.map((u) => {
+    const t = sanitizeListText(u.text);
+    return `${u.id}|${t}|${t}`;
+  });
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildCoeiroinkTranscripts(utterances: DatasetUtterance[]): string {
+  const lines = utterances.map((u) => `${u.id}:${sanitizeListText(u.text)}`);
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildTranscriptsJsonl(utterances: DatasetUtterance[]): string {
+  const lines = utterances.map((u) =>
+    JSON.stringify({
+      id: u.id,
+      subset: u.subset,
+      text: u.text,
+      ...(u.kana ? { kana: u.kana } : {}),
+      durationSec: u.durationSec ?? null,
+      rmsDb: u.rmsDb ?? null,
+      peakDb: u.peakDb ?? null,
+      clippingRatio: u.clippingRatio ?? null,
+      flags: u.flags,
+    })
+  );
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildDatasetManifest(
+  job: DatasetJobSummary | DatasetJobDetail,
+  selectedFormats: DatasetFormatId[],
+  includedUtterances: DatasetUtterance[],
+  exportOptions?: { sbv2SampleRate: number; rvcSampleRate: number; speakerSlug: string }
+): string {
+  const totalDurationSec = Number(
+    includedUtterances.reduce((acc, u) => acc + (u.durationSec ?? 0), 0).toFixed(2)
+  );
+  const flaggedCount = includedUtterances.filter((u) => u.flags.length > 0).length;
+
+  const manifest = {
+    schemaVersion: 1,
+    generatedBy: 'Koe Studio',
+    exportedAt: new Date().toISOString(),
+    jobId: job.id,
+    jobStatus: job.status,
+    speakerSlug: exportOptions?.speakerSlug ?? job.options.speakerSlug,
+    selectedFormats,
+    sampleRates: {
+      master: 24000,
+      sbv2: exportOptions?.sbv2SampleRate ?? job.options.sbv2SampleRate,
+      gptSovits: 24000,
+      piper: 22050,
+      coeiroink: 44100,
+      rvc: exportOptions?.rvcSampleRate ?? job.options.rvcSampleRate,
+    },
+    preset: job.preset,
+    options: job.options,
+    stats: {
+      totalInJob: job.stats.total,
+      includedCount: includedUtterances.length,
+      failedInJob: job.stats.failed,
+      flaggedInExport: flaggedCount,
+      totalDurationSec,
+    },
+    corpusAttribution: {
+      name: 'ITA Corpus (Inter-field Task Accelerating Corpus)',
+      source: 'https://github.com/mmorise/ita-corpus',
+      license: 'Public Domain (text only)',
+    },
+    termsNotice:
+      'Gemini API Additional Terms of Service restrict using the Services to develop models that compete with Gemini API / Google AI Studio.',
+    utterances: includedUtterances.map((u) => ({
+      id: u.id,
+      subset: u.subset,
+      text: u.text,
+      durationSec: u.durationSec ?? null,
+      flags: u.flags,
+    })),
+  };
+
+  return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+export function buildDatasetReadme(
+  job: DatasetJobSummary | DatasetJobDetail,
+  selectedFormats: DatasetFormatId[],
+  speakerSlug: string,
+  sampleRates?: { sbv2SampleRate: number; rvcSampleRate: number }
+): string {
+  const sbv2Rate = sampleRates?.sbv2SampleRate ?? job.options.sbv2SampleRate;
+  const rvcRate = sampleRates?.rvcSampleRate ?? job.options.rvcSampleRate;
+  const lines: string[] = [
+    '============================================================',
+    'Koe Studio - Voice Dataset Export',
+    '============================================================',
+    `Job ID:        ${job.id}`,
+    `Preset Name:   ${job.preset.name}`,
+    `Speaker Slug:  ${speakerSlug}`,
+    `Model:         ${job.preset.model}`,
+    `Voice:         ${job.preset.voiceName}`,
+    `Temperature:   ${job.options.temperatureOverride ?? (job.preset.useTemperature ? job.preset.temperature : 'default')}`,
+    `Corpus:        ${job.options.corpusPreset}`,
+    `Formats:       ${selectedFormats.join(', ')}`,
+    `Exported At:   ${new Date().toISOString()}`,
+    '',
+    '--- 共通ファイル ---',
+    '- manifest.json      : プリセット複製・演出プロンプト・設定・統計情報',
+    '- transcripts.jsonl  : 1行1発話の書き起こしと品質指標 (flags 等)',
+    '- README.txt         : 本ファイル',
+    '',
+    '--- 同梱ツール別フォルダの使い方 ---',
+  ];
+
+  if (selectedFormats.includes('sbv2')) {
+    lines.push(
+      `[Style-Bert-VITS2] (${sbv2Rate}Hz / mono / 16bit)`,
+      `  1. style-bert-vits2/Data/${speakerSlug}/ を Style-Bert-VITS2 の Data/ 配下へコピー`,
+      `  2. esd.list 内の形式は "raw/<id>.wav|${speakerSlug}|JP|<text>" (UTF-8, LF)`,
+      '  3. WebUI または preprocess_text.py から前処理を開始してください。',
+      ''
+    );
+  }
+  if (selectedFormats.includes('gpt-sovits')) {
+    lines.push(
+      '[GPT-SoVITS] (24000Hz / mono / 16bit)',
+      '  1. gpt-sovits/ フォルダを学習環境の英数字パスに配置してください。',
+      '  2. train.list は相対パス "wavs/<id>.wav|speaker|ja|text" です。',
+      '  3. 絶対パスが必要な場合は gpt-sovits/ 内で "python rewrite_paths.py" を実行すると train_abs.list が生成されます。',
+      ''
+    );
+  }
+  if (selectedFormats.includes('piper')) {
+    lines.push(
+      '[Piper / LJSpeech] (22050Hz / mono / 16bit)',
+      '  1. Piper 単話者形式: piper/metadata.csv (<id>|<text>, 2列)',
+      '  2. Coqui TTS / VITS 等向け: piper/metadata_ljspeech3.csv (<id>|<text>|<text>, 3列)',
+      '  3. 音声は Piper 標準の 22050Hz にリサンプリング済みです。',
+      ''
+    );
+  }
+  if (selectedFormats.includes('coeiroink')) {
+    lines.push(
+      '[MYCOEIROINK / COEIROINK] (44100Hz / mono / 16bit)',
+      '  1. coeiroink/wavs/ に 44.1kHz / 16bit / mono の WAV を格納しています。',
+      '  2. coeiroink/transcripts_utf8.txt は "<id>:<text>" (UTF-8, BOMなし) です。',
+      ''
+    );
+  }
+  if (selectedFormats.includes('rvc')) {
+    lines.push(
+      `[RVC] (${rvcRate}Hz / mono / 16bit)`,
+      `  1. rvc/clips/ に個別発話 WAV、rvc/${speakerSlug}_full.wav に 0.3秒無音挟みの結合 WAV を収録しています。`,
+      '  2. RVC 学習ではテキスト書き起こしは不要です。',
+      ''
+    );
+  }
+
+  lines.push(
+    '--- 品質フラグ (transcripts.jsonl / manifest.json) ---',
+    '- too_short   : 文字数に対して音声が短すぎる（途中切れの疑い）',
+    '- too_long    : 文字数に対して音声が長すぎる（余計な発話や無音残りの疑い）',
+    '- near_silent : 音量が極端に小さい／無音',
+    '- clipping    : 音割れ（クリッピング）率が高い',
+    '',
+    '--- コーパス出典 ---',
+    'ITA Corpus (Inter-field Task Accelerating Corpus)',
+    'https://github.com/mmorise/ita-corpus (Public Domain / テキストのみ)',
+    '',
+    '--- 利用規約上の注意 ---',
+    'Gemini API 追加利用規約には「Gemini API や Google AI Studio と競合するモデルの開発に本サービスを使用してはならない」という制限があります。',
+    '生成データの利用・モデル学習・配布が規約に適合するかの最終判断は利用者ご自身で行ってください。',
+    ''
+  );
+
+  return lines.join('\n');
+}

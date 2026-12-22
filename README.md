@@ -14,6 +14,18 @@ Gemini TTS モデルを呼び出し、声のパラメータや演出指示を直
 - **1話者 & 2話者対談モード**: 3.8系の `speechMetadata.speaker` と 2.5系のディレクターズ・ノート形式を自動切替
 - **ボーカルタグ挿入**: `<short pause>`, `<breath>`, `<sigh>`, `<gasp>`, `<laugh>` などをカーソル位置へワンクリック挿入
 - **波形スタジオプレイヤー＆履歴聴き比べ**: Web Audio波形表示、クリックシーク、ループ、再生速度切替（0.75x〜1.5x）、WAVダウンロード、生成テイクの聴き比べ
+- **音声モデル学習用データセット出力（1話者プリセット）**:
+  - ITAコーパス（EMOTION 100文 + RECITATION 324文 = 424文、パブリックドメイン）や独自台本（`.txt` 読込・追加併用可）を一括合成
+  - 後処理（前後無音トリム・`-1 dBFS` ピーク正規化）と品質チェック（長さ・無音・音割れ検知＋自動リトライ）
+  - マスター24kHz WAVをローカル（`data/datasets/`）に保持し、ダウンロード時に選択ツール別形式へ変換して ZIP 出力：
+    - **Style-Bert-VITS2** (`esd.list`, 24kHz / 44.1kHz)
+    - **GPT-SoVITS** (`train.list` + `rewrite_paths.py`, 24kHz)
+    - **Piper / LJSpeech** (`metadata.csv` 2列 & 3列, 22050Hz)
+    - **MYCOEIROINK / COEIROINK** (`transcripts_utf8.txt`, 44100Hz)
+    - **RVC** (個別クリップ + 0.3秒無音挟みの結合長尺WAV, 24k / 40k / 48kHz)
+  - RPM 制限時の自動バックオフ、RPD（日次上限）枯渇時の自動一時停止、サーバー再起動後の未完了分スキップ再開、失敗分・警告分の再生成に対応
+  - ※ 22050Hz / 40kHz / 44.1kHz / 48kHz へのリサンプリングには `ffmpeg` を使用します。
+  - ※ **利用規約上の注意**: Gemini API 追加利用規約では「Gemini API / Google AI Studio と競合するモデルの開発」への利用が制限されています。用途が規約に適合するかの最終判断は利用者ご自身で行ってください。
 - **ローカル永続化 & JSON入出力**: プリセットは `data/presets.json`、生成音声は `data/audio/` に保存され、JSONエクスポート／インポートにも対応
 
 ## セットアップ & 起動

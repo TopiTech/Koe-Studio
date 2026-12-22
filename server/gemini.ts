@@ -95,13 +95,141 @@ export interface TtsGenerationResult {
   latencyMs: number;
 }
 
-export async function generateGeminiTts(req: GenerateTtsRequest): Promise<TtsGenerationResult> {
+export class GeminiApiError extends Error {
+  readonly status: number;
+  readonly retryable: boolean;
+  readonly quotaKind?: 'rpm' | 'rpd' | 'other';
+  readonly retryAfterMs?: number;
+  readonly apiStatus?: string;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      retryable: boolean;
+      quotaKind?: 'rpm' | 'rpd' | 'other';
+      retryAfterMs?: number;
+      apiStatus?: string;
+    }
+  ) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.status = opts.status;
+    this.retryable = opts.retryable;
+    this.quotaKind = opts.quotaKind;
+    this.retryAfterMs = opts.retryAfterMs;
+    this.apiStatus = opts.apiStatus;
+  }
+}
+
+function parseRetryAfterHeader(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return undefined;
+}
+
+function parseDurationStringMs(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)s$/i);
+  if (!match) return undefined;
+  const sec = Number(match[1]);
+  return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined;
+}
+
+interface RawGeminiErrorBody {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    details?: Array<{
+      retryDelay?: string;
+      violations?: Array<{
+        quotaId?: string;
+        quotaMetric?: string;
+        description?: string;
+      }>;
+    }>;
+  };
+}
+
+export function parseGeminiErrorResponse(
+  status: number,
+  retryAfterHeader: string | null,
+  json: unknown
+): GeminiApiError {
+  const body = (json && typeof json === 'object' ? json : {}) as RawGeminiErrorBody;
+  const apiMsg = body.error?.message || `HTTP ${status}`;
+  const apiStatus = body.error?.status;
+
+  let retryAfterMs = parseRetryAfterHeader(retryAfterHeader);
+  const details = Array.isArray(body.error?.details) ? body.error.details : [];
+  let isRpd = false;
+
+  const rpdPattern = /perday|per_day|per day|daily|\brpd\b/i;
+  if (rpdPattern.test(apiMsg)) {
+    isRpd = true;
+  }
+
+  for (const detail of details) {
+    const delayMs = parseDurationStringMs(detail?.retryDelay);
+    if (delayMs !== undefined) {
+      retryAfterMs = retryAfterMs !== undefined ? Math.max(retryAfterMs, delayMs) : delayMs;
+    }
+    if (Array.isArray(detail?.violations)) {
+      for (const v of detail.violations) {
+        const combined = `${v.quotaId || ''} ${v.quotaMetric || ''} ${v.description || ''}`;
+        if (rpdPattern.test(combined)) {
+          isRpd = true;
+        }
+      }
+    }
+  }
+
+  let quotaKind: 'rpm' | 'rpd' | 'other' | undefined;
+  if (status === 429) {
+    quotaKind = isRpd ? 'rpd' : 'rpm';
+  } else if (isRpd) {
+    quotaKind = 'rpd';
+  }
+
+  const retryable =
+    quotaKind === 'rpd'
+      ? false
+      : status === 429 || status === 408 || status >= 500;
+
+  return new GeminiApiError(`Gemini API エラー (${status}): ${apiMsg}`, {
+    status,
+    retryable,
+    quotaKind,
+    retryAfterMs,
+    apiStatus,
+  });
+}
+
+export async function generateGeminiTts(
+  req: GenerateTtsRequest,
+  options?: { signal?: AbortSignal }
+): Promise<TtsGenerationResult> {
   const apiKey = getApiKey();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY が .env に設定されていません。');
+    throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
+      status: 401,
+      retryable: false,
+    });
   }
   if (!req.script || !req.script.trim()) {
-    throw new Error('読み上げテキストを入力してください。');
+    throw new GeminiApiError('読み上げテキストを入力してください。', {
+      status: 400,
+      retryable: false,
+    });
   }
 
   const payload = buildGeminiTtsPayload({
@@ -118,8 +246,11 @@ export async function generateGeminiTts(req: GenerateTtsRequest): Promise<TtsGen
   });
 
   const startedAt = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90000);
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), 90000);
+  const combinedSignal = options?.signal
+    ? AbortSignal.any([options.signal, timeoutController.signal])
+    : timeoutController.signal;
 
   let response: Response;
   try {
@@ -135,20 +266,31 @@ export async function generateGeminiTts(req: GenerateTtsRequest): Promise<TtsGen
           contents: payload.contents,
           generationConfig: payload.generationConfig,
         }),
-        signal: controller.signal,
+        signal: combinedSignal,
       }
     );
   } catch (err) {
     clearTimeout(timer);
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。');
+    if (options?.signal?.aborted) {
+      const abortErr = new Error('処理が中断されました。');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
-    throw new Error(`Gemini API への接続に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new GeminiApiError(
+        'Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。',
+        { status: 408, retryable: true }
+      );
+    }
+    throw new GeminiApiError(
+      `Gemini API への接続に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+      { status: 0, retryable: true }
+    );
   }
   clearTimeout(timer);
 
   const latencyMs = Date.now() - startedAt;
-  const json = (await response.json()) as {
+  const json = (await response.json().catch(() => ({}))) as {
     error?: { code?: number; message?: string; status?: string };
     candidates?: Array<{
       finishReason?: string;
@@ -162,16 +304,16 @@ export async function generateGeminiTts(req: GenerateTtsRequest): Promise<TtsGen
   };
 
   if (!response.ok) {
-    const apiMsg = json.error?.message || `HTTP ${response.status}`;
-    throw new Error(`Gemini API エラー (${response.status}): ${apiMsg}`);
+    throw parseGeminiErrorResponse(response.status, response.headers.get('retry-after'), json);
   }
 
   const parts = json.candidates?.[0]?.content?.parts || [];
   const audioPart = parts.find((p) => p.inlineData?.data);
   if (!audioPart?.inlineData?.data) {
     const finishReason = json.candidates?.[0]?.finishReason;
-    throw new Error(
-      `音声データが返却されませんでした${finishReason ? ` (finishReason: ${finishReason})` : ''}。プロンプトやテキストを見直してください。`
+    throw new GeminiApiError(
+      `音声データが返却されませんでした${finishReason ? ` (finishReason: ${finishReason})` : ''}。プロンプトやテキストを見直してください。`,
+      { status: 502, retryable: true }
     );
   }
 

@@ -1,0 +1,514 @@
+import { AlertTriangle, ChevronDown, ChevronUp, FileUp, Loader2, Package, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { CORPUS_PRESET_OPTIONS, resolveCorpusEntries } from '../../shared/corpus/ita';
+import {
+  DATASET_FORMAT_CATALOG,
+  DEFAULT_DATASET_FORMATS,
+  isValidDatasetFormatId,
+  sanitizeSpeakerSlug,
+} from '../../shared/datasetFormats';
+import type {
+  CorpusPresetId,
+  CreateDatasetJobRequest,
+  CustomVoiceInfo,
+  DatasetFormatId,
+  VoicePreset,
+} from '../../shared/types';
+
+const STORAGE_KEY_FORMATS = 'koe-studio:dataset-formats';
+
+function loadSavedFormats(): DatasetFormatId[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_FORMATS);
+    if (!raw) return [...DEFAULT_DATASET_FORMATS];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [...DEFAULT_DATASET_FORMATS];
+    const valid = parsed.filter((f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f));
+    return valid.length > 0 ? valid : [...DEFAULT_DATASET_FORMATS];
+  } catch {
+    return [...DEFAULT_DATASET_FORMATS];
+  }
+}
+
+interface DatasetExportDialogProps {
+  preset: VoicePreset;
+  customVoices: CustomVoiceInfo[];
+  hasFfmpeg: boolean;
+  onClose: () => void;
+  onSubmit: (req: CreateDatasetJobRequest) => Promise<void>;
+}
+
+export function DatasetExportDialog({
+  preset,
+  customVoices,
+  hasFfmpeg,
+  onClose,
+  onSubmit,
+}: DatasetExportDialogProps) {
+  const [selectedFormats, setSelectedFormats] = useState<DatasetFormatId[]>(() => {
+    const saved = loadSavedFormats();
+    return hasFfmpeg ? saved : saved.filter((f) => f !== 'piper' && f !== 'coeiroink');
+  });
+  const [corpusPreset, setCorpusPreset] = useState<CorpusPresetId>('ita-all-424');
+  const [customText, setCustomText] = useState('');
+  const [appendCustom, setAppendCustom] = useState(false);
+  const [speakerSlug, setSpeakerSlug] = useState(() =>
+    sanitizeSpeakerSlug(preset.name, preset.voiceName)
+  );
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [useTempOverride, setUseTempOverride] = useState(false);
+  const [temperatureOverride, setTemperatureOverride] = useState(0.35);
+  const [concurrency, setConcurrency] = useState(1);
+  const [minIntervalMs, setMinIntervalMs] = useState(1500);
+  const [sbv2SampleRate, setSbv2SampleRate] = useState<24000 | 44100>(24000);
+  const [rvcSampleRate, setRvcSampleRate] = useState<24000 | 40000 | 48000>(24000);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, submitting]);
+
+  const effectiveEntries = useMemo(
+    () =>
+      resolveCorpusEntries(
+        corpusPreset,
+        customText,
+        corpusPreset !== 'custom' && appendCustom
+      ),
+    [corpusPreset, customText, appendCustom]
+  );
+
+  const customVoiceWarning = useMemo(() => {
+    if (!preset.voiceName.startsWith('voice_')) return null;
+    const match = customVoices.find((v) => v.id === preset.voiceName);
+    if (!match?.expireTime) return null;
+    const expireMs = Date.parse(match.expireTime);
+    if (Number.isNaN(expireMs)) return null;
+    const diffMs = expireMs - Date.now();
+    if (diffMs <= 0) {
+      return `カスタムボイス「${match.displayName}」の有効期限（${match.expireTime}）が切れています。生成に失敗する可能性があります。`;
+    }
+    if (diffMs <= 24 * 60 * 60 * 1000) {
+      return `カスタムボイス「${match.displayName}」の有効期限まで24時間未満です（${match.expireTime}）。`;
+    }
+    return null;
+  }, [preset.voiceName, customVoices]);
+
+  const toggleFormat = (id: DatasetFormatId) => {
+    setSelectedFormats((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleLoadTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+      if (corpusPreset !== 'custom') {
+        setAppendCustom(true);
+      }
+    } catch {
+      setError('テキストファイルの読み込みに失敗しました。');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const estimatedMinutes = useMemo(() => {
+    const count = effectiveEntries.length;
+    if (count === 0) return 0;
+    const perCallSec = Math.max(3.5 / Math.max(1, concurrency), minIntervalMs / 1000);
+    return Math.max(1, Math.ceil((count * perCallSec) / 60));
+  }, [effectiveEntries.length, concurrency, minIntervalMs]);
+
+  const estimatedSizeMb = useMemo(() => {
+    // Master 24kHz mono 16-bit ~= 48KB/s, average ~4s/utterance => ~0.19MB/utterance
+    return Math.max(1, Math.round(effectiveEntries.length * 0.19));
+  }, [effectiveEntries.length]);
+
+  const normalizedSlug = sanitizeSpeakerSlug(speakerSlug, preset.voiceName);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedFormats.length === 0) {
+      setError('出力ツールを1つ以上選択してください。');
+      return;
+    }
+    if (effectiveEntries.length === 0) {
+      setError('読み上げる台本が0件です。');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      try {
+        localStorage.setItem(STORAGE_KEY_FORMATS, JSON.stringify(selectedFormats));
+      } catch {
+        // Ignore storage quota errors
+      }
+      await onSubmit({
+        presetId: preset.id,
+        speakerSlug: normalizedSlug,
+        formats: selectedFormats,
+        corpusPreset,
+        customText: corpusPreset === 'custom' || appendCustom ? customText : undefined,
+        appendCustomToCorpus: corpusPreset !== 'custom' && appendCustom,
+        temperatureOverride: useTempOverride ? temperatureOverride : null,
+        concurrency,
+        minIntervalMs,
+        sbv2SampleRate,
+        rvcSampleRate,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ジョブの作成に失敗しました。');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="dataset-dialog-title"
+      onClick={() => !submitting && onClose()}
+    >
+      <form
+        className="modal-card"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleSubmit}
+      >
+        <div className="modal-head">
+          <div>
+            <h2 id="dataset-dialog-title" className="modal-title">
+              <Package size={16} />
+              音声モデル用データセット出力
+            </h2>
+            <div className="section-hint" style={{ marginTop: 2 }}>
+              対象: <strong>{preset.name}</strong>（{preset.voiceName} / {preset.model}）
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            onClick={onClose}
+            disabled={submitting}
+            aria-label="閉じる"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {customVoiceWarning && (
+            <div className="warn-banner" style={{ marginBottom: 12 }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span>{customVoiceWarning}</span>
+            </div>
+          )}
+
+          <div className="dialog-field">
+            <label className="field-label" htmlFor="dataset-speaker-slug">
+              話者ID（ZIP内フォルダ名・英数字推奨）
+            </label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                id="dataset-speaker-slug"
+                type="text"
+                className="text-input mono"
+                value={speakerSlug}
+                onChange={(e) => setSpeakerSlug(e.target.value)}
+                placeholder="例: my_voice"
+              />
+              <span className="badge mono" style={{ whiteSpace: 'nowrap' }}>
+                → {normalizedSlug}
+              </span>
+            </div>
+          </div>
+
+          <div className="dialog-field">
+            <div className="section-head" style={{ marginBottom: 6 }}>
+              <span className="field-label" style={{ marginBottom: 0 }}>
+                出力ツール（複数選択可・あとから再選択して再ダウンロード可能）
+              </span>
+              {!hasFfmpeg && (
+                <span className="badge badge-warn">ffmpeg 未検出</span>
+              )}
+            </div>
+            <div className="format-grid">
+              {DATASET_FORMAT_CATALOG.map((fmt) => {
+                const disabledByFfmpeg = fmt.requiresFfmpeg && !hasFfmpeg;
+                const checked = selectedFormats.includes(fmt.id);
+                return (
+                  <label
+                    key={fmt.id}
+                    className={`format-card ${checked ? 'selected' : ''} ${disabledByFfmpeg ? 'disabled' : ''}`}
+                    title={
+                      disabledByFfmpeg
+                        ? 'この形式のリサンプリングには ffmpeg が必要です'
+                        : fmt.description
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabledByFfmpeg}
+                      onChange={() => toggleFormat(fmt.id)}
+                    />
+                    <div className="format-card-body">
+                      <div className="format-card-top">
+                        <span className="format-card-title">{fmt.label}</span>
+                        <span className="badge mono">{fmt.outputHint}</span>
+                      </div>
+                      <div className="format-card-desc">{fmt.description}</div>
+                      {disabledByFfmpeg && (
+                        <div className="format-card-note">ffmpeg が必要なため無効</div>
+                      )}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="dialog-field">
+            <label className="field-label" htmlFor="dataset-corpus-select">
+              読み上げコーパス
+            </label>
+            <select
+              id="dataset-corpus-select"
+              className="text-input"
+              value={corpusPreset}
+              onChange={(e) => setCorpusPreset(e.target.value as CorpusPresetId)}
+            >
+              {CORPUS_PRESET_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label} — {opt.description}
+                </option>
+              ))}
+            </select>
+
+            <div style={{ marginTop: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                {corpusPreset === 'custom' ? (
+                  <span className="section-hint">
+                    1行1発話（または <span className="mono">ID:本文</span> 形式）で入力
+                  </span>
+                ) : (
+                  <label className="inline-check">
+                    <input
+                      type="checkbox"
+                      checked={appendCustom}
+                      onChange={(e) => setAppendCustom(e.target.checked)}
+                    />
+                    ITAコーパスに独自台本を追加する
+                  </label>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <FileUp size={12} />
+                  .txt 読込
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,text/plain"
+                  hidden
+                  onChange={handleLoadTxt}
+                />
+              </div>
+
+              {(corpusPreset === 'custom' || appendCustom) && (
+                <textarea
+                  className="text-area mono"
+                  rows={4}
+                  placeholder={'CUSTOM_001:こんにちは、よろしくお願いします。\n今日もいい天気ですね。'}
+                  value={customText}
+                  onChange={(e) => setCustomText(e.target.value)}
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="dialog-field">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ paddingLeft: 0 }}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              詳細設定（Temperature / 並列数 / 間隔 / サンプルレート）
+            </button>
+
+            {showAdvanced && (
+              <div className="advanced-box">
+                <div className="field-grid-2">
+                  <div>
+                    <label className="inline-check" style={{ marginBottom: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={useTempOverride}
+                        onChange={(e) => setUseTempOverride(e.target.checked)}
+                      />
+                      Temperature を上書き（推奨 0.3〜0.5）
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <input
+                        type="range"
+                        className="studio-range"
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        disabled={!useTempOverride}
+                        value={temperatureOverride}
+                        onChange={(e) => setTemperatureOverride(Number(e.target.value))}
+                      />
+                      <span className="mono" style={{ fontSize: 12, minWidth: 36, textAlign: 'right' }}>
+                        {temperatureOverride.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="field-label" htmlFor="dataset-concurrency">
+                      同時並列数（1〜3）
+                    </label>
+                    <select
+                      id="dataset-concurrency"
+                      className="text-input"
+                      value={concurrency}
+                      onChange={(e) => setConcurrency(Number(e.target.value))}
+                    >
+                      <option value={1}>1（推奨・RPM制限に安全）</option>
+                      <option value={2}>2</option>
+                      <option value={3}>3</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="field-label" htmlFor="dataset-min-interval">
+                      リクエスト最小間隔 (ms)
+                    </label>
+                    <input
+                      id="dataset-min-interval"
+                      type="number"
+                      className="text-input mono"
+                      min={0}
+                      max={60000}
+                      step={250}
+                      value={minIntervalMs}
+                      onChange={(e) => setMinIntervalMs(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div>
+                      <label className="field-label" htmlFor="dataset-sbv2-rate">
+                        SBV2 レート
+                      </label>
+                      <select
+                        id="dataset-sbv2-rate"
+                        className="text-input mono"
+                        value={sbv2SampleRate}
+                        onChange={(e) => setSbv2SampleRate(Number(e.target.value) as 24000 | 44100)}
+                      >
+                        <option value={24000}>24kHz</option>
+                        <option value={44100} disabled={!hasFfmpeg}>
+                          44.1kHz{!hasFfmpeg ? ' (ffmpeg要)' : ''}
+                        </option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="field-label" htmlFor="dataset-rvc-rate">
+                        RVC レート
+                      </label>
+                      <select
+                        id="dataset-rvc-rate"
+                        className="text-input mono"
+                        value={rvcSampleRate}
+                        onChange={(e) =>
+                          setRvcSampleRate(Number(e.target.value) as 24000 | 40000 | 48000)
+                        }
+                      >
+                        <option value={24000}>24kHz</option>
+                        <option value={40000} disabled={!hasFfmpeg}>
+                          40kHz{!hasFfmpeg ? ' (ffmpeg要)' : ''}
+                        </option>
+                        <option value={48000} disabled={!hasFfmpeg}>
+                          48kHz{!hasFfmpeg ? ' (ffmpeg要)' : ''}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="estimate-bar">
+            <span>
+              発話数 / API回数: <strong className="mono">{effectiveEntries.length}</strong> 件
+            </span>
+            <span>
+              所要時間目安: <strong className="mono">約 {estimatedMinutes} 分</strong>
+            </span>
+            <span>
+              マスター容量目安: <strong className="mono">約 {estimatedSizeMb} MB</strong>
+            </span>
+          </div>
+
+          <div className="warn-banner" style={{ marginTop: 10 }}>
+            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>
+              <strong>利用規約上の注意:</strong> Gemini API 追加利用規約では「Gemini API や Google AI Studio と競合するモデルの開発」への利用が制限されています。
+              また API の1日上限（RPD）に達した場合は自動で一時停止し、リセット後に続きから再開できます。
+            </span>
+          </div>
+
+          {error && <div className="error-banner">{error}</div>}
+        </div>
+
+        <div className="modal-foot">
+          <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+            キャンセル
+          </button>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={submitting || selectedFormats.length === 0 || effectiveEntries.length === 0}
+          >
+            {submitting ? (
+              <>
+                <Loader2 size={14} className="spin" />
+                ジョブを作成中...
+              </>
+            ) : (
+              <>
+                <Package size={14} />
+                データセット生成を開始（{effectiveEntries.length}文）
+              </>
+            )}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

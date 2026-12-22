@@ -1,0 +1,767 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  concatWavsWithSilence,
+  detectFfmpeg,
+  extractPcmFromWav,
+  postProcessDatasetWav,
+  resampleWavWithFfmpeg,
+  wrapPcmAsWav,
+} from '../server/audio';
+import { DatasetJobManager } from '../server/datasetJob';
+import { GeminiApiError, parseGeminiErrorResponse } from '../server/gemini';
+import { createApp } from '../server/index';
+import { LocalStore } from '../server/store';
+import { createZipBuffer } from '../server/zip';
+import {
+  ITA_CORPUS,
+  ITA_EMOTION_CORPUS,
+  ITA_RECITATION_CORPUS,
+  parseCustomCorpusLines,
+  resolveCorpusEntries,
+} from '../shared/corpus/ita';
+import {
+  buildCoeiroinkTranscripts,
+  buildDatasetManifest,
+  buildDatasetReadme,
+  buildGptSovitsTrainList,
+  buildLjspeech3MetadataCsv,
+  buildPiperMetadataCsv,
+  buildSbv2EsdList,
+  buildTranscriptsJsonl,
+  sanitizeListText,
+  sanitizeSpeakerSlug,
+} from '../shared/datasetFormats';
+import type { DatasetUtterance } from '../shared/types';
+
+const execFileAsync = promisify(execFile);
+
+function makeSineWav(params: {
+  sampleRate?: number;
+  durationSec: number;
+  amplitude: number;
+  freqHz?: number;
+  leadingSilenceSec?: number;
+  trailingSilenceSec?: number;
+}): Buffer {
+  const sampleRate = params.sampleRate ?? 24000;
+  const freq = params.freqHz ?? 440;
+  const lead = Math.round(sampleRate * (params.leadingSilenceSec ?? 0));
+  const body = Math.round(sampleRate * params.durationSec);
+  const trail = Math.round(sampleRate * (params.trailingSilenceSec ?? 0));
+  const total = lead + body + trail;
+  const pcm = Buffer.alloc(total * 2);
+
+  for (let i = 0; i < body; i++) {
+    const t = i / sampleRate;
+    const raw = Math.round(Math.sin(2 * Math.PI * freq * t) * params.amplitude);
+    const clamped = Math.max(-32768, Math.min(32767, raw));
+    pcm.writeInt16LE(clamped, (lead + i) * 2);
+  }
+  return wrapPcmAsWav(pcm, sampleRate, 1, 16).buffer;
+}
+
+async function expandZip(zipPath: string, destDir: string): Promise<void> {
+  await fs.mkdir(destDir, { recursive: true });
+  await execFileAsync('pwsh', [
+    '-NoProfile',
+    '-Command',
+    `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+  ]);
+}
+
+describe('ITA corpus & custom corpus parsing', () => {
+  it('contains exact ITA counts and unique IDs', () => {
+    expect(ITA_EMOTION_CORPUS).toHaveLength(100);
+    expect(ITA_RECITATION_CORPUS).toHaveLength(324);
+    expect(ITA_CORPUS).toHaveLength(424);
+    expect(new Set(ITA_CORPUS.map((e) => e.id)).size).toBe(424);
+    expect(ITA_EMOTION_CORPUS[0].id).toBe('EMOTION100_001');
+    expect(ITA_RECITATION_CORPUS[0].id).toBe('RECITATION324_001');
+    expect(ITA_EMOTION_CORPUS[0].kana).toBeTruthy();
+  });
+
+  it('resolves presets and parses custom lines with deduplicated IDs', () => {
+    expect(resolveCorpusEntries('ita-sample-20')).toHaveLength(20);
+    const custom = parseCustomCorpusLines(
+      ['# comment', '', 'A01:おはよう', 'A01:重複テスト', '自動IDの文です。'].join('\n')
+    );
+    expect(custom.map((e) => e.id)).toEqual(['A01', 'A01_2', 'CUSTOM_001']);
+    expect(custom[2].text).toBe('自動IDの文です。');
+
+    const appended = resolveCorpusEntries('ita-sample-20', 'EMOTION100_001:追加文', true);
+    expect(appended).toHaveLength(21);
+    expect(appended[20].id).toBe('EMOTION100_001_2');
+  });
+});
+
+describe('datasetFormats', () => {
+  const sampleUtterances: DatasetUtterance[] = [
+    {
+      id: 'EMOTION100_001',
+      subset: 'emotion',
+      text: 'こんにちは|世界\nテスト',
+      kana: 'コンニチワ',
+      status: 'done',
+      attempts: 1,
+      durationSec: 2.3,
+      rmsDb: -16.5,
+      peakDb: -1.0,
+      clippingRatio: 0,
+      flags: [],
+    },
+  ];
+
+  it('sanitizes speaker slugs and list text delimiters', () => {
+    expect(sanitizeSpeakerSlug('日本語プリセット', 'Kore')).toBe('Kore');
+    expect(sanitizeSpeakerSlug('My Voice!! 01', 'Kore')).toBe('My_Voice_01');
+    expect(sanitizeSpeakerSlug('日本語のみ', '日本語のみ')).toBe('speaker');
+    expect(sanitizeListText('a|b\nc\td')).toBe('a｜b c d');
+  });
+
+  it('builds valid list strings for all text-based formats', () => {
+    expect(buildSbv2EsdList(sampleUtterances, 'my_spk')).toBe(
+      'raw/EMOTION100_001.wav|my_spk|JP|こんにちは｜世界 テスト\n'
+    );
+    expect(buildGptSovitsTrainList(sampleUtterances, 'my_spk')).toBe(
+      'wavs/EMOTION100_001.wav|my_spk|ja|こんにちは｜世界 テスト\n'
+    );
+    expect(buildPiperMetadataCsv(sampleUtterances)).toBe(
+      'EMOTION100_001|こんにちは｜世界 テスト\n'
+    );
+    expect(buildLjspeech3MetadataCsv(sampleUtterances)).toBe(
+      'EMOTION100_001|こんにちは｜世界 テスト|こんにちは｜世界 テスト\n'
+    );
+    expect(buildCoeiroinkTranscripts(sampleUtterances)).toBe(
+      'EMOTION100_001:こんにちは｜世界 テスト\n'
+    );
+
+    const jsonl = JSON.parse(buildTranscriptsJsonl(sampleUtterances).trim());
+    expect(jsonl.id).toBe('EMOTION100_001');
+    expect(jsonl.durationSec).toBe(2.3);
+  });
+
+  it('builds manifest JSON and README with attribution & terms notice', () => {
+    const fakeJob = {
+      id: 'ds-1-abc',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      status: 'completed' as const,
+      preset: {
+        id: 'p1',
+        name: 'Test',
+        model: 'gemini-3.8-flash-tts',
+        mode: 'single' as const,
+        voiceName: 'Kore',
+        temperature: 0.7,
+        useTemperature: true,
+        controls: {
+          pace: 0,
+          pitchTone: 0,
+          energy: 0,
+          expressiveness: 0,
+          intimacy: 0,
+          emotions: [],
+          role: '',
+          accent: '',
+          customStyle: '',
+        },
+        useManualStyleOverride: false,
+        manualStyleOverride: '',
+        compiledStyle: 'natural',
+      },
+      options: {
+        speakerSlug: 'test_spk',
+        formats: ['sbv2', 'rvc'] as const,
+        corpusPreset: 'ita-sample-20' as const,
+        concurrency: 1,
+        minIntervalMs: 1000,
+        sbv2SampleRate: 24000 as const,
+        rvcSampleRate: 24000 as const,
+        maxQualityRetries: 2,
+      },
+      stats: {
+        total: 1,
+        done: 1,
+        failed: 0,
+        pending: 0,
+        running: 0,
+        flagged: 0,
+        totalDurationSec: 2.3,
+        avgLatencyMs: 100,
+        etaSec: null,
+      },
+    };
+    const manifest = JSON.parse(
+      buildDatasetManifest(
+        { ...fakeJob, options: { ...fakeJob.options, formats: ['sbv2', 'rvc'] } },
+        ['sbv2', 'rvc'],
+        sampleUtterances
+      )
+    );
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.stats.includedCount).toBe(1);
+    expect(manifest.corpusAttribution.name).toContain('ITA Corpus');
+
+    const readme = buildDatasetReadme(
+      { ...fakeJob, options: { ...fakeJob.options, formats: ['sbv2', 'rvc'] } },
+      ['sbv2', 'rvc'],
+      'test_spk'
+    );
+    expect(readme).toContain('Style-Bert-VITS2');
+    expect(readme).toContain('RVC');
+    expect(readme).toContain('mmorise/ita-corpus');
+    expect(readme).toContain('競合するモデル');
+  });
+});
+
+describe('audio post-processing, concat, and ffmpeg resampling', () => {
+  it('trims silence leaving ~100ms padding and peak-normalizes to -1 dBFS', () => {
+    const raw = makeSineWav({
+      durationSec: 1.0,
+      amplitude: 8000,
+      leadingSilenceSec: 0.6,
+      trailingSilenceSec: 0.6,
+    });
+    const res = postProcessDatasetWav(raw, 10);
+
+    // Expect ~1.0s body + ~0.1s lead + ~0.1s trail = ~1.2s
+    expect(res.wav.durationSec).toBeGreaterThan(1.15);
+    expect(res.wav.durationSec).toBeLessThan(1.25);
+    expect(res.flags).toEqual([]);
+
+    const { pcm } = extractPcmFromWav(res.wav.buffer);
+    let maxPeak = 0;
+    for (let i = 0; i < pcm.length / 2; i++) {
+      maxPeak = Math.max(maxPeak, Math.abs(pcm.readInt16LE(i * 2)));
+    }
+    const targetPeak = Math.round(32767 * 10 ** (-1 / 20)); // ~29204
+    expect(Math.abs(maxPeak - targetPeak)).toBeLessThan(20);
+  });
+
+  it('detects clipping BEFORE normalization and detects silence', () => {
+    const clipped = makeSineWav({
+      durationSec: 1.0,
+      amplitude: 40000,
+    });
+    const clippedRes = postProcessDatasetWav(clipped, 10);
+    expect(clippedRes.flags).toContain('clipping');
+    expect(clippedRes.clippingRatio).toBeGreaterThan(0.005);
+
+    const silent = wrapPcmAsWav(Buffer.alloc(24000 * 2, 0), 24000, 1, 16).buffer;
+    const silentRes = postProcessDatasetWav(silent, 10);
+    expect(silentRes.flags).toContain('near_silent');
+  });
+
+  it('concatenates WAV buffers with exact silence gap', () => {
+    const a = makeSineWav({ durationSec: 0.5, amplitude: 10000 });
+    const b = makeSineWav({ durationSec: 0.5, amplitude: 10000 });
+    const combined = concatWavsWithSilence([a, b], 0.3, 24000);
+    expect(combined.durationSec).toBe(1.3);
+    expect(combined.sampleRate).toBe(24000);
+  });
+
+  it('resamples WAV cleanly via ffmpeg when available', async () => {
+    const hasFfmpeg = await detectFfmpeg();
+    expect(hasFfmpeg).toBe(true);
+
+    const src = makeSineWav({ sampleRate: 24000, durationSec: 1.0, amplitude: 12000 });
+    const wav22 = await resampleWavWithFfmpeg(src, 22050);
+    const meta22 = extractPcmFromWav(wav22);
+    expect(meta22.sampleRate).toBe(22050);
+    expect(meta22.channels).toBe(1);
+    expect(meta22.bitDepth).toBe(16);
+    expect(wav22.readUInt32LE(4)).toBe(wav22.length - 8);
+    expect(wav22.readUInt32LE(40)).toBe(meta22.pcm.length);
+    const dur22 = meta22.pcm.length / (22050 * 2);
+    expect(dur22).toBeGreaterThan(0.95);
+    expect(dur22).toBeLessThan(1.05);
+
+    const wav44 = await resampleWavWithFfmpeg(src, 44100);
+    const meta44 = extractPcmFromWav(wav44);
+    expect(meta44.sampleRate).toBe(44100);
+    expect(wav44.readUInt32LE(4)).toBe(wav44.length - 8);
+  });
+});
+
+describe('parseGeminiErrorResponse', () => {
+  it('classifies RPM 429 with retryDelay and Retry-After as retryable', () => {
+    const err = parseGeminiErrorResponse(429, '12', {
+      error: {
+        message: 'Quota exceeded for quota metric Requests per minute',
+        status: 'RESOURCE_EXHAUSTED',
+        details: [{ retryDelay: '15.5s' }],
+      },
+    });
+    expect(err.status).toBe(429);
+    expect(err.quotaKind).toBe('rpm');
+    expect(err.retryable).toBe(true);
+    expect(err.retryAfterMs).toBe(15500);
+  });
+
+  it('classifies RPD 429 QuotaFailure as non-retryable rpd', () => {
+    const err = parseGeminiErrorResponse(429, null, {
+      error: {
+        message: 'You exceeded your current quota',
+        status: 'RESOURCE_EXHAUSTED',
+        details: [
+          {
+            violations: [
+              {
+                quotaId: 'GenerateRequestsPerDayPerProjectPerModel',
+                quotaMetric: 'generativelanguage.googleapis.com/generate_requests_per_day',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(err.quotaKind).toBe('rpd');
+    expect(err.retryable).toBe(false);
+  });
+});
+
+describe('zip writer', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const d of tempDirs.splice(0)) {
+      await fs.rm(d, { recursive: true, force: true });
+    }
+  });
+
+  it('creates a valid ZIP readable by Expand-Archive with UTF-8 names and exact bytes', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-zip-test-'));
+    tempDirs.push(tmp);
+
+    const wav = makeSineWav({ durationSec: 0.25, amplitude: 12000 });
+    const textBytes = Buffer.from('こんにちは|テスト\n', 'utf8');
+    const zipBuf = await createZipBuffer([
+      { name: 'dataset/テスト.txt', data: textBytes },
+      { name: 'dataset/wavs/001.wav', data: wav },
+    ]);
+
+    const zipPath = path.join(tmp, 'out.zip');
+    const extractDir = path.join(tmp, 'extracted');
+    await fs.writeFile(zipPath, zipBuf);
+    await expandZip(zipPath, extractDir);
+
+    const gotText = await fs.readFile(path.join(extractDir, 'dataset', 'テスト.txt'));
+    const gotWav = await fs.readFile(path.join(extractDir, 'dataset', 'wavs', '001.wav'));
+    expect(gotText.equals(textBytes)).toBe(true);
+    expect(gotWav.equals(wav)).toBe(true);
+  });
+});
+
+describe('DatasetJobManager', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const d of tempDirs.splice(0)) {
+      await fs.rm(d, { recursive: true, force: true });
+    }
+  });
+
+  it('retries RPM 429 and completes', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-rpm-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Single', mode: 'single', voiceName: 'Kore' });
+
+    let calls = 0;
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new GeminiApiError('Too many requests', {
+            status: 429,
+            retryable: true,
+            quotaKind: 'rpm',
+            retryAfterMs: 10,
+          });
+        }
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 50,
+        };
+      },
+    });
+
+    const created = await manager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: 'テスト文です。',
+      minIntervalMs: 0,
+    });
+
+    const finished = await manager.waitForJob(created.id);
+    expect(finished?.status).toBe('completed');
+    expect(finished?.stats.done).toBe(1);
+    expect(calls).toBe(2);
+  });
+
+  it('pauses on RPD exhaustion with clear pauseReason', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-rpd-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Single', mode: 'single', voiceName: 'Kore' });
+
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async () => {
+        throw new GeminiApiError('Daily limit reached', {
+          status: 429,
+          retryable: false,
+          quotaKind: 'rpd',
+        });
+      },
+    });
+
+    const created = await manager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '一行目\n二行目',
+      minIntervalMs: 0,
+    });
+
+    const paused = await manager.waitForJob(created.id);
+    expect(paused?.status).toBe('paused');
+    expect(paused?.pauseReason).toContain('RPD');
+    expect(paused?.stats.pending).toBe(2);
+  });
+
+  it('recovers running job as paused on restart and skips already-done utterances', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-restart-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Single', mode: 'single', voiceName: 'Kore' });
+
+    const manager1 = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async (req) => {
+        if (req.script.includes('二行目')) {
+          throw new GeminiApiError('RPD', { status: 429, retryable: false, quotaKind: 'rpd' });
+        }
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 30,
+        };
+      },
+    });
+
+    const created = await manager1.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '一行目\n二行目',
+      minIntervalMs: 0,
+    });
+    const paused = await manager1.waitForJob(created.id);
+    expect(paused?.status).toBe('paused');
+    expect(paused?.stats.done).toBe(1);
+
+    // Simulate a server restart where job.json was left as 'running'
+    const jobJsonPath = path.join(tmp, 'data', 'datasets', created.id, 'job.json');
+    const diskJob = JSON.parse(await fs.readFile(jobJsonPath, 'utf8'));
+    diskJob.status = 'running';
+    await fs.writeFile(jobJsonPath, JSON.stringify(diskJob, null, 2), 'utf8');
+
+    const resumedScripts: string[] = [];
+    const manager2 = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async (req) => {
+        resumedScripts.push(req.script);
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 30,
+        };
+      },
+    });
+    await manager2.initialize();
+
+    const recovered = manager2.getJob(created.id);
+    expect(recovered?.status).toBe('paused');
+    expect(recovered?.pauseReason).toContain('再起動');
+
+    await manager2.resumeJob(created.id);
+    const done = await manager2.waitForJob(created.id);
+    expect(done?.status).toBe('completed');
+    expect(done?.stats.done).toBe(2);
+    expect(resumedScripts).toEqual(['二行目']);
+  });
+
+  it('retries flagged silent output, supports retryJob(failed), and supports cancelJob', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-retry-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Single', mode: 'single', voiceName: 'Kore' });
+
+    let attemptForA = 0;
+    let failB = true;
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async (req) => {
+        if (req.script === '発話A') {
+          attemptForA += 1;
+          // First attempt silent (flagged), second attempt clean
+          const amp = attemptForA === 1 ? 0 : 12000;
+          return {
+            wav: {
+              buffer: makeSineWav({ durationSec: 1.0, amplitude: amp }),
+              durationSec: 1.0,
+              sampleRate: 24000,
+              channels: 1,
+              bitDepth: 16,
+            },
+            compiledStyle: 'natural',
+            latencyMs: 20,
+          };
+        }
+        if (failB) {
+          throw new GeminiApiError('Bad request', { status: 400, retryable: false });
+        }
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 20,
+        };
+      },
+    });
+
+    const job = await manager.createJob({
+      presetId: preset.id,
+      formats: ['gpt-sovits'],
+      corpusPreset: 'custom',
+      customText: '発話A\n発話B',
+      minIntervalMs: 0,
+    });
+    const afterFirst = await manager.waitForJob(job.id);
+    expect(attemptForA).toBe(2);
+    expect(afterFirst?.stats.done).toBe(1);
+    expect(afterFirst?.stats.failed).toBe(1);
+
+    failB = false;
+    await manager.retryJob(job.id, 'failed');
+    const afterRetry = await manager.waitForJob(job.id);
+    expect(afterRetry?.status).toBe('completed');
+    expect(afterRetry?.stats.done).toBe(2);
+    expect(afterRetry?.stats.failed).toBe(0);
+
+    // Cancel test with slow mock
+    const managerCancel = new DatasetJobManager(tmp, store, {
+      generate: async (_req, opts) =>
+        new Promise((_, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    });
+    const slowJob = await managerCancel.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '遅い発話',
+      minIntervalMs: 0,
+    });
+    const cancelled = await managerCancel.cancelJob(slowJob.id);
+    expect(cancelled.status).toBe('cancelled');
+    await managerCancel.waitForJob(slowJob.id);
+    expect(managerCancel.getJob(slowJob.id)?.status).toBe('cancelled');
+  });
+});
+
+describe('API integration (/api/datasets)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const d of tempDirs.splice(0)) {
+      await fs.rm(d, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects multi-speaker presets, prevents path traversal, and streams full 5-tool ZIP', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-api-ds-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const singlePreset = await store.createPreset({
+      name: 'API Single',
+      mode: 'single',
+      voiceName: 'Kore',
+    });
+    const multiPreset = await store.createPreset({
+      name: 'API Multi',
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: 'A', voiceName: 'Kore', styleNote: '' },
+        { id: 's2', label: 'B', voiceName: 'Puck', styleNote: '' },
+      ],
+    });
+
+    const app = createApp(tmp, {
+      datasetDeps: {
+        sleep: async () => undefined,
+        generate: async () => ({
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 25,
+        }),
+      },
+    });
+    await app.locals.datasetReady;
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      const health = (await healthRes.json()) as { hasFfmpeg: boolean };
+      expect(health.hasFfmpeg).toBe(true);
+
+      // Multi-speaker must be rejected with 400
+      const multiRes = await fetch(`${baseUrl}/api/datasets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          presetId: multiPreset.id,
+          formats: ['sbv2'],
+          corpusPreset: 'custom',
+          customText: 'テスト',
+        }),
+      });
+      expect(multiRes.status).toBe(400);
+
+      // Invalid job ID must be rejected with 400
+      const badIdRes = await fetch(`${baseUrl}/api/datasets/..%2Fpresets.json`);
+      expect(badIdRes.status).toBe(400);
+
+      // Create valid single-speaker job
+      const createRes = await fetch(`${baseUrl}/api/datasets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          presetId: singlePreset.id,
+          speakerSlug: 'api_voice',
+          formats: ['sbv2', 'gpt-sovits', 'piper', 'coeiroink', 'rvc'],
+          corpusPreset: 'custom',
+          customText: '一つ目のテスト文です。\n二つ目のテスト文です。',
+          minIntervalMs: 0,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { job } = (await createRes.json()) as { job: { id: string } };
+
+      await app.locals.datasetManager.waitForJob(job.id);
+
+      // Download ZIP with all 5 formats
+      const dlRes = await fetch(
+        `${baseUrl}/api/datasets/${job.id}/download?formats=sbv2,gpt-sovits,piper,coeiroink,rvc&sbv2Rate=24000&rvcRate=24000`
+      );
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get('content-type')).toContain('application/zip');
+      const zipBuffer = Buffer.from(await dlRes.arrayBuffer());
+
+      const zipPath = path.join(tmp, 'dataset.zip');
+      const outDir = path.join(tmp, 'unzipped');
+      await fs.writeFile(zipPath, zipBuffer);
+      await expandZip(zipPath, outDir);
+
+      const roots = await fs.readdir(outDir);
+      expect(roots).toHaveLength(1);
+      const root = path.join(outDir, roots[0]);
+
+      // Verify lists
+      const esdLines = (
+        await fs.readFile(path.join(root, 'style-bert-vits2/Data/api_voice/esd.list'), 'utf8')
+      )
+        .trim()
+        .split('\n');
+      expect(esdLines).toHaveLength(2);
+      expect(esdLines[0]).toMatch(/^raw\/CUSTOM_001\.wav\|api_voice\|JP\|/);
+
+      const gsvLines = (await fs.readFile(path.join(root, 'gpt-sovits/train.list'), 'utf8'))
+        .trim()
+        .split('\n');
+      expect(gsvLines).toHaveLength(2);
+      expect(gsvLines[0]).toMatch(/^wavs\/CUSTOM_001\.wav\|api_voice\|ja\|/);
+
+      const piperLines = (await fs.readFile(path.join(root, 'piper/metadata.csv'), 'utf8'))
+        .trim()
+        .split('\n');
+      expect(piperLines).toHaveLength(2);
+
+      const coeLines = (
+        await fs.readFile(path.join(root, 'coeiroink/transcripts_utf8.txt'), 'utf8')
+      )
+        .trim()
+        .split('\n');
+      expect(coeLines).toHaveLength(2);
+
+      // Verify sample rates
+      const piperWav = await fs.readFile(path.join(root, 'piper/wavs/CUSTOM_001.wav'));
+      expect(extractPcmFromWav(piperWav).sampleRate).toBe(22050);
+
+      const coeWav = await fs.readFile(path.join(root, 'coeiroink/wavs/CUSTOM_001.wav'));
+      expect(extractPcmFromWav(coeWav).sampleRate).toBe(44100);
+
+      const rvcFullWav = await fs.readFile(path.join(root, 'rvc/api_voice_full.wav'));
+      const rvcMeta = extractPcmFromWav(rvcFullWav);
+      expect(rvcMeta.sampleRate).toBe(24000);
+      // 2 clips (~1.0s each) + 0.3s silence gap = ~2.3s
+      expect(rvcMeta.pcm.length / (24000 * 2)).toBeGreaterThan(2.1);
+
+      // Verify manifest & README
+      const manifest = JSON.parse(await fs.readFile(path.join(root, 'manifest.json'), 'utf8'));
+      expect(manifest.stats.includedCount).toBe(2);
+      expect(manifest.selectedFormats).toEqual(['sbv2', 'gpt-sovits', 'piper', 'coeiroink', 'rvc']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

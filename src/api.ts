@@ -1,6 +1,10 @@
 import type {
   ApiHealthResponse,
+  CreateDatasetJobRequest,
   CustomVoiceInfo,
+  DatasetFormatId,
+  DatasetJobDetail,
+  DatasetJobSummary,
   DesignVoiceRequest,
   GenerateTtsRequest,
   TakeRecord,
@@ -102,5 +106,78 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(req),
     });
+  },
+
+  async listDatasetJobs(): Promise<DatasetJobSummary[]> {
+    const res = await requestJson<{ jobs: DatasetJobSummary[] }>('/api/datasets');
+    return res.jobs;
+  },
+
+  async createDatasetJob(req: CreateDatasetJobRequest): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>('/api/datasets', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+    return res.job;
+  },
+
+  async getDatasetJob(id: string): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(`/api/datasets/${encodeURIComponent(id)}`);
+    return res.job;
+  },
+
+  async pauseDatasetJob(id: string): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(
+      `/api/datasets/${encodeURIComponent(id)}/pause`,
+      { method: 'POST' }
+    );
+    return res.job;
+  },
+
+  async resumeDatasetJob(id: string): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(
+      `/api/datasets/${encodeURIComponent(id)}/resume`,
+      { method: 'POST' }
+    );
+    return res.job;
+  },
+
+  async cancelDatasetJob(id: string): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(
+      `/api/datasets/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' }
+    );
+    return res.job;
+  },
+
+  async retryDatasetJob(id: string, scope: 'failed' | 'flagged'): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(
+      `/api/datasets/${encodeURIComponent(id)}/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      }
+    );
+    return res.job;
+  },
+
+  async deleteDatasetJob(id: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(`/api/datasets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getDatasetDownloadUrl(
+    id: string,
+    formats: DatasetFormatId[],
+    sbv2SampleRate: 24000 | 44100,
+    rvcSampleRate: 24000 | 40000 | 48000
+  ): string {
+    const params = new URLSearchParams({
+      formats: formats.join(','),
+      sbv2Rate: String(sbv2SampleRate),
+      rvcRate: String(rvcSampleRate),
+    });
+    return `/api/datasets/${encodeURIComponent(id)}/download?${params.toString()}`;
   },
 };

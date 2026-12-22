@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Loader2,
+  Package,
   Play,
   RotateCcw,
   Save,
@@ -22,7 +23,9 @@ import {
 } from '../shared/catalog';
 import { buildGeminiTtsPayload, compileStyleInstruction } from '../shared/promptCompiler';
 import type {
+  CreateDatasetJobRequest,
   CustomVoiceInfo,
+  DatasetJobSummary,
   SpeakerMode,
   TakeRecord,
   TtsModelOption,
@@ -30,6 +33,8 @@ import type {
   VoicePreset,
 } from '../shared/types';
 import { api } from './api';
+import { DatasetExportDialog } from './components/DatasetExportDialog';
+import { DatasetJobsPanel } from './components/DatasetJobsPanel';
 import { PresetSidebar } from './components/PresetSidebar';
 import { VoicePicker } from './components/VoicePicker';
 import { WaveformPlayer } from './components/WaveformPlayer';
@@ -84,8 +89,12 @@ function toDraft(preset: VoicePreset): Omit<VoicePreset, 'id' | 'createdAt' | 'u
 export function App() {
   const [models, setModels] = useState<TtsModelOption[]>(DEFAULT_TTS_MODELS);
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
+  const [hasFfmpeg, setHasFfmpeg] = useState(false);
   const [customVoices, setCustomVoices] = useState<CustomVoiceInfo[]>([]);
   const [designingVoice, setDesigningVoice] = useState(false);
+  const [datasetJobs, setDatasetJobs] = useState<DatasetJobSummary[]>([]);
+  const [rightTab, setRightTab] = useState<'takes' | 'datasets'>('takes');
+  const [showDatasetDialog, setShowDatasetDialog] = useState(false);
 
   const [presets, setPresets] = useState<VoicePreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
@@ -124,19 +133,22 @@ export function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [health, loadedPresets, loadedTakes, loadedVoices] = await Promise.all([
+        const [health, loadedPresets, loadedTakes, loadedVoices, loadedJobs] = await Promise.all([
           api.getHealth(),
           api.listPresets(),
           api.listTakes(),
           api.listCustomVoices(),
+          api.listDatasetJobs().catch(() => [] as DatasetJobSummary[]),
         ]);
         setHasApiKey(health.hasApiKey);
+        setHasFfmpeg(Boolean(health.hasFfmpeg));
         if (health.models.length > 0) {
           setModels(health.models);
         }
         setCustomVoices(loadedVoices);
         setPresets(loadedPresets);
         setTakes(loadedTakes);
+        setDatasetJobs(loadedJobs);
         if (loadedPresets.length > 0) {
           setActivePresetId(loadedPresets[0].id);
           setDraft(toDraft(loadedPresets[0]));
@@ -150,6 +162,49 @@ export function App() {
       }
     })();
   }, []);
+
+  const hasActiveDatasetJob = useMemo(
+    () => datasetJobs.some((j) => j.status === 'running' || j.status === 'queued'),
+    [datasetJobs]
+  );
+
+  const refreshDatasetJobs = async () => {
+    try {
+      const jobs = await api.listDatasetJobs();
+      setDatasetJobs(jobs);
+    } catch {
+      // Ignore transient polling failures
+    }
+  };
+
+  useEffect(() => {
+    if (!hasActiveDatasetJob) return;
+    const timer = window.setInterval(() => {
+      void refreshDatasetJobs();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDatasetJob]);
+
+  const handleCreateDatasetJob = async (req: CreateDatasetJobRequest) => {
+    const job = await api.createDatasetJob(req);
+    await refreshDatasetJobs();
+    setRightTab('datasets');
+    showToast(`データセット生成を開始しました（${job.stats.total}文）`);
+  };
+
+  const handlePlayDatasetUtterance = (
+    jobId: string,
+    jobName: string,
+    utteranceId: string,
+    text: string
+  ) => {
+    setPreviewAudio({
+      audioUrl: `/api/datasets/${encodeURIComponent(jobId)}/wav/${encodeURIComponent(utteranceId)}`,
+      title: `${jobName} — ${utteranceId}`,
+      subtitle: text,
+    });
+    setAutoPlayKey((k) => k + 1);
+  };
 
   const activePreset = useMemo(
     () => presets.find((p) => p.id === activePresetId) || null,
@@ -616,6 +671,22 @@ export function App() {
                   別名保存
                 </button>
               )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowDatasetDialog(true)}
+                disabled={!activePreset || isDirty || draft.mode === 'multi'}
+                title={
+                  draft.mode === 'multi'
+                    ? 'データセット出力は1話者プリセットのみ対応しています'
+                    : !activePreset || isDirty
+                      ? '先にプリセットを保存してください'
+                      : 'このプリセットから学習用データセットを生成・出力'
+                }
+              >
+                <Package size={13} />
+                データセット出力
+              </button>
               {activePreset && isDirty && (
                 <button
                   type="button"
@@ -1133,11 +1204,45 @@ export function App() {
 
             <div className="section-block">
               <div className="section-head">
-                <h3 className="section-title">生成履歴・聴き比べ ({takes.length})</h3>
-                <span className="section-hint">クリックで即再生</span>
+                <div className="panel-tabs" role="tablist" aria-label="出力パネル切替">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightTab === 'takes'}
+                    className={`panel-tab ${rightTab === 'takes' ? 'active' : ''}`}
+                    onClick={() => setRightTab('takes')}
+                  >
+                    生成履歴 ({takes.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightTab === 'datasets'}
+                    className={`panel-tab ${rightTab === 'datasets' ? 'active' : ''}`}
+                    onClick={() => {
+                      setRightTab('datasets');
+                      void refreshDatasetJobs();
+                    }}
+                  >
+                    {hasActiveDatasetJob && <span className="tab-live-dot" />}
+                    データセット ({datasetJobs.length})
+                  </button>
+                </div>
+                <span className="section-hint">
+                  {rightTab === 'takes' ? 'クリックで即再生' : '中断・再開・ZIP出力'}
+                </span>
               </div>
 
-              {takes.length === 0 ? (
+              {rightTab === 'datasets' ? (
+                <DatasetJobsPanel
+                  jobs={datasetJobs}
+                  hasFfmpeg={hasFfmpeg}
+                  onRefresh={refreshDatasetJobs}
+                  onPlayUtterance={handlePlayDatasetUtterance}
+                  onToast={showToast}
+                  onError={(msg) => setErrorMsg(msg)}
+                />
+              ) : takes.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', padding: '6px 0' }}>
                   まだ生成された音声はありません。パラメータを調整して「音声を生成」を押してください。
                 </div>
@@ -1215,6 +1320,16 @@ export function App() {
           </div>
         </section>
       </main>
+
+      {showDatasetDialog && activePreset && (
+        <DatasetExportDialog
+          preset={activePreset}
+          customVoices={customVoices}
+          hasFfmpeg={hasFfmpeg}
+          onClose={() => setShowDatasetDialog(false)}
+          onSubmit={handleCreateDatasetJob}
+        />
+      )}
 
       {toast && <div className="toast">{toast}</div>}
     </div>
