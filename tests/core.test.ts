@@ -7,6 +7,7 @@ import { LocalStore } from '../server/store';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import {
   buildGeminiTtsPayload,
+  clampSlider,
   compileStyleInstruction,
   parseDialogueScript,
 } from '../shared/promptCompiler';
@@ -95,6 +96,59 @@ describe('promptCompiler', () => {
       { speaker: 'A', text: '一行目\n二行目もA' },
       { speaker: 'B', text: '次はB' },
     ]);
+  });
+
+  it('handles NaN/Infinity in clampSlider and missing fields in compileStyleInstruction', () => {
+    expect(clampSlider(Number.NaN, -2, 2)).toBe(0);
+    expect(clampSlider(Number.POSITIVE_INFINITY, -2, 2)).toBe(0);
+    expect(clampSlider(Number.NaN, 1, 3)).toBe(1);
+    expect(clampSlider(99, -2, 2)).toBe(2);
+
+    const style = compileStyleInstruction({
+      ...DEFAULT_CONTROLS,
+      pace: Number.NaN,
+      emotions: ['calm', 'unknown-emotion'],
+    });
+    expect(style).toContain('Pace: natural conversational pacing');
+    expect(style).toContain('Mood: calm, reassuring, steady');
+  });
+
+  it('prevents false speaker switching on colons inside dialogue and handles empty speaker labels', () => {
+    const speakers = [
+      { id: 's1', label: 'ミナ', voiceName: 'Aoede', styleNote: '' },
+      { id: 's2', label: 'ケンジ', voiceName: 'Puck', styleNote: '' },
+    ];
+    const lines = parseDialogueScript('ミナ: 時刻は12:30です\n注意: 確認してください\nケンジ: 了解！', speakers);
+    expect(lines).toEqual([
+      { speaker: 'ミナ', text: '時刻は12:30です\n注意: 確認してください' },
+      { speaker: 'ケンジ', text: '了解！' },
+    ]);
+
+    const emptyLabelPayload = buildGeminiTtsPayload({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: '  ', voiceName: ' Aoede ', styleNote: '' },
+        { id: 's2', label: '', voiceName: ' Puck ', styleNote: '' },
+      ],
+      temperature: Number.NaN,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'こんにちは',
+    });
+    expect(emptyLabelPayload.generationConfig.temperature).toBeUndefined();
+    expect(emptyLabelPayload.generationConfig.speechConfig).toEqual({
+      multiSpeakerVoiceConfig: {
+        speakerVoiceConfigs: [
+          { speaker: 's1', voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } } },
+          { speaker: 's2', voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } } },
+        ],
+      },
+    });
+    expect(emptyLabelPayload.contents[0].parts[0].speechMetadata?.speaker).toBe('s1');
   });
 
   it('uses flat voice field for custom Voice Design IDs (voice_...)', () => {
@@ -212,5 +266,45 @@ describe('LocalStore', () => {
 
     const deletedPreset = await store.deletePreset(created.id);
     expect(deletedPreset).toBe(true);
+  });
+
+  it('serializes concurrent initialization and mutations without temp file leaks or lost updates', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-race-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+
+    const [presetsInit, takesInit] = await Promise.all([store.listPresets(), store.listTakes()]);
+    expect(presetsInit.length).toBeGreaterThanOrEqual(5);
+    expect(takesInit).toEqual([]);
+
+    const createdList = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        store.createPreset({ id: 'dup-id', name: `並列-${i}`, temperature: i * 0.5 })
+      )
+    );
+    const afterCreates = await store.listPresets();
+    expect(afterCreates).toHaveLength(presetsInit.length + 8);
+    expect(new Set(createdList.map((p) => p.id)).size).toBe(8);
+
+    const targetId = createdList[0].id;
+    await Promise.all([
+      store.updatePreset(targetId, { favorite: true, temperature: 99 }),
+      store.updatePreset(targetId, { description: 'updated-desc', controls: { ...DEFAULT_CONTROLS, pace: 99 } }),
+    ]);
+    const updated = (await store.listPresets()).find((p) => p.id === targetId);
+    expect(updated?.favorite).toBe(true);
+    expect(updated?.temperature).toBe(2);
+    expect(updated?.description).toBe('updated-desc');
+    expect(updated?.controls.pace).toBe(2);
+
+    // Strip unknown properties on update
+    const withExtra = await store.updatePreset(targetId, {
+      name: 'Clean',
+      extraProp: 'should-not-persist',
+    });
+    expect(withExtra && 'extraProp' in withExtra).toBe(false);
+
+    const dataFiles = await fs.readdir(path.join(tmp, 'data'));
+    expect(dataFiles.filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });

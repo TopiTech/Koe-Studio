@@ -11,33 +11,99 @@ import type {
   VoicePreset,
 } from '../shared/types';
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+const DEFAULT_TIMEOUT_MS = 30000;
+const LONG_TIMEOUT_MS = 110000;
+
+function extractErrorMessage(body: unknown): string | undefined {
+  if (typeof body === 'object' && body !== null && 'error' in body) {
+    const errVal = (body as { error?: unknown }).error;
+    if (typeof errVal === 'string' && errVal.trim()) {
+      return errVal;
+    }
   }
-  return data;
+  return undefined;
+}
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<T> {
+  const timeoutController = new AbortController();
+  const timer = window.setTimeout(() => timeoutController.abort(), timeoutMs);
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, timeoutController.signal])
+    : timeoutController.signal;
+
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers,
+      signal,
+    });
+  } catch (err) {
+    if (init?.signal?.aborted) {
+      throw err;
+    }
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('サーバーからの応答がタイムアウトしました。');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  const rawText = await res.text();
+  if (!res.ok) {
+    let errorMsg: string | undefined;
+    if (rawText) {
+      try {
+        errorMsg = extractErrorMessage(JSON.parse(rawText));
+      } catch {
+        // Non-JSON error response; fall back to HTTP status
+      }
+    }
+    throw new Error(errorMsg || `HTTP ${res.status}`);
+  }
+
+  if (!rawText) {
+    throw new Error(`サーバーから空の応答が返されました (HTTP ${res.status})`);
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error('サーバー応答の JSON 解析に失敗しました。');
+  }
 }
 
 export const api = {
-  getHealth(): Promise<ApiHealthResponse> {
-    return requestJson<ApiHealthResponse>('/api/health');
+  getHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
+    return requestJson<ApiHealthResponse>('/api/health', { signal });
   },
 
-  async listCustomVoices(): Promise<CustomVoiceInfo[]> {
-    const res = await requestJson<{ voices: CustomVoiceInfo[] }>('/api/voices');
-    return res.voices;
+  async listCustomVoices(signal?: AbortSignal): Promise<CustomVoiceInfo[]> {
+    const res = await requestJson<{ voices: CustomVoiceInfo[] }>('/api/voices', { signal });
+    return Array.isArray(res.voices) ? res.voices : [];
   },
 
-  designVoice(req: DesignVoiceRequest): Promise<{ voice: CustomVoiceInfo; sampleAudioUrl?: string }> {
-    return requestJson('/api/voices/design', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    });
+  designVoice(
+    req: DesignVoiceRequest
+  ): Promise<{ voice: CustomVoiceInfo; sampleAudioUrl?: string }> {
+    return requestJson(
+      '/api/voices/design',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      LONG_TIMEOUT_MS
+    );
   },
 
   async deleteCustomVoice(id: string): Promise<void> {
@@ -46,9 +112,9 @@ export const api = {
     });
   },
 
-  async listPresets(): Promise<VoicePreset[]> {
-    const res = await requestJson<{ presets: VoicePreset[] }>('/api/presets');
-    return res.presets;
+  async listPresets(signal?: AbortSignal): Promise<VoicePreset[]> {
+    const res = await requestJson<{ presets: VoicePreset[] }>('/api/presets', { signal });
+    return Array.isArray(res.presets) ? res.presets : [];
   },
 
   async createPreset(preset: Partial<VoicePreset>): Promise<VoicePreset> {
@@ -60,10 +126,13 @@ export const api = {
   },
 
   async updatePreset(id: string, patch: Partial<VoicePreset>): Promise<VoicePreset> {
-    const res = await requestJson<{ preset: VoicePreset }>(`/api/presets/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    });
+    const res = await requestJson<{ preset: VoicePreset }>(
+      `/api/presets/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      }
+    );
     return res.preset;
   },
 
@@ -78,12 +147,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ presets, replace }),
     });
-    return res.presets;
+    return Array.isArray(res.presets) ? res.presets : [];
   },
 
-  async listTakes(): Promise<TakeRecord[]> {
-    const res = await requestJson<{ takes: TakeRecord[] }>('/api/takes');
-    return res.takes;
+  async listTakes(signal?: AbortSignal): Promise<TakeRecord[]> {
+    const res = await requestJson<{ takes: TakeRecord[] }>('/api/takes', { signal });
+    return Array.isArray(res.takes) ? res.takes : [];
   },
 
   async deleteTake(id: string): Promise<void> {
@@ -102,15 +171,19 @@ export const api = {
       compiledStyle: string;
     };
   }> {
-    return requestJson('/api/tts/generate', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    });
+    return requestJson(
+      '/api/tts/generate',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      LONG_TIMEOUT_MS
+    );
   },
 
-  async listDatasetJobs(): Promise<DatasetJobSummary[]> {
-    const res = await requestJson<{ jobs: DatasetJobSummary[] }>('/api/datasets');
-    return res.jobs;
+  async listDatasetJobs(signal?: AbortSignal): Promise<DatasetJobSummary[]> {
+    const res = await requestJson<{ jobs: DatasetJobSummary[] }>('/api/datasets', { signal });
+    return Array.isArray(res.jobs) ? res.jobs : [];
   },
 
   async createDatasetJob(req: CreateDatasetJobRequest): Promise<DatasetJobDetail> {
@@ -121,8 +194,11 @@ export const api = {
     return res.job;
   },
 
-  async getDatasetJob(id: string): Promise<DatasetJobDetail> {
-    const res = await requestJson<{ job: DatasetJobDetail }>(`/api/datasets/${encodeURIComponent(id)}`);
+  async getDatasetJob(id: string, signal?: AbortSignal): Promise<DatasetJobDetail> {
+    const res = await requestJson<{ job: DatasetJobDetail }>(
+      `/api/datasets/${encodeURIComponent(id)}`,
+      { signal }
+    );
     return res.job;
   },
 

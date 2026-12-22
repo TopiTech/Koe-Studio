@@ -9,6 +9,8 @@ import type {
 import { normalizeGeminiAudioToWav, type NormalizedWav } from './audio';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const CUSTOM_VOICE_ID_RE = /^voice_[a-zA-Z0-9_-]+$/;
 
 let cachedModels: { expiresAt: number; models: TtsModelOption[] } | null = null;
 
@@ -31,14 +33,13 @@ export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
     return DEFAULT_TTS_MODELS;
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(`${GEMINI_API_BASE}/models?pageSize=200`, {
       headers: { 'x-goog-api-key': apiKey },
       signal: controller.signal,
     });
-    clearTimeout(timer);
 
     if (!res.ok) {
       return DEFAULT_TTS_MODELS;
@@ -76,7 +77,11 @@ export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
           displayName: raw.displayName || id,
           badge: 'TTS',
           description: raw.description || 'Gemini TTS model',
-          family: id.includes('3.8') ? 'gemini-3.8' : id.includes('3.1') ? 'gemini-3.1' : 'gemini-2.5',
+          family: id.includes('3.8')
+            ? 'gemini-3.8'
+            : id.includes('3.1')
+              ? 'gemini-3.1'
+              : 'gemini-2.5',
         });
       }
     }
@@ -86,6 +91,8 @@ export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
     return finalModels;
   } catch {
     return DEFAULT_TTS_MODELS;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -201,9 +208,7 @@ export function parseGeminiErrorResponse(
   }
 
   const retryable =
-    quotaKind === 'rpd'
-      ? false
-      : status === 429 || status === 408 || status >= 500;
+    quotaKind === 'rpd' ? false : status === 429 || status === 408 || status >= 500;
 
   return new GeminiApiError(`Gemini API エラー (${status}): ${apiMsg}`, {
     status,
@@ -212,6 +217,10 @@ export function parseGeminiErrorResponse(
     retryAfterMs,
     apiStatus,
   });
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
 }
 
 export async function generateGeminiTts(
@@ -225,7 +234,13 @@ export async function generateGeminiTts(
       retryable: false,
     });
   }
-  if (!req.script || !req.script.trim()) {
+  if (!req.model || typeof req.model !== 'string' || !MODEL_ID_RE.test(req.model)) {
+    throw new GeminiApiError('不正なモデルIDです。', {
+      status: 400,
+      retryable: false,
+    });
+  }
+  if (!req.script || typeof req.script !== 'string' || !req.script.trim()) {
     throw new GeminiApiError('読み上げテキストを入力してください。', {
       status: 400,
       retryable: false,
@@ -253,6 +268,20 @@ export async function generateGeminiTts(
     : timeoutController.signal;
 
   let response: Response;
+  let json: {
+    error?: { code?: number; message?: string; status?: string };
+    candidates?: Array<{
+      finishReason?: string;
+      content?: {
+        parts?: Array<{
+          inlineData?: { mimeType?: string; data?: string };
+          text?: string;
+        }>;
+      };
+    }>;
+  };
+  let latencyMs = 0;
+
   try {
     response = await fetch(
       `${GEMINI_API_BASE}/models/${encodeURIComponent(req.model)}:generateContent`,
@@ -269,14 +298,15 @@ export async function generateGeminiTts(
         signal: combinedSignal,
       }
     );
+    latencyMs = Date.now() - startedAt;
+    json = (await response.json().catch(() => ({}))) as typeof json;
   } catch (err) {
-    clearTimeout(timer);
     if (options?.signal?.aborted) {
       const abortErr = new Error('処理が中断されました。');
       abortErr.name = 'AbortError';
       throw abortErr;
     }
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (isAbortError(err)) {
       throw new GeminiApiError(
         'Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。',
         { status: 408, retryable: true }
@@ -286,22 +316,9 @@ export async function generateGeminiTts(
       `Gemini API への接続に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
       { status: 0, retryable: true }
     );
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-
-  const latencyMs = Date.now() - startedAt;
-  const json = (await response.json().catch(() => ({}))) as {
-    error?: { code?: number; message?: string; status?: string };
-    candidates?: Array<{
-      finishReason?: string;
-      content?: {
-        parts?: Array<{
-          inlineData?: { mimeType?: string; data?: string };
-          text?: string;
-        }>;
-      };
-    }>;
-  };
 
   if (!response.ok) {
     throw parseGeminiErrorResponse(response.status, response.headers.get('retry-after'), json);
@@ -367,15 +384,15 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
       headers: { 'x-goog-api-key': apiKey },
       signal: controller.signal,
     });
-    clearTimeout(timer);
     if (!res.ok) return [];
     const data = (await res.json()) as { voices?: RawApiVoice[] };
     return (data.voices || [])
       .filter((v) => v.id && (v.type === 'prompted' || v.id.startsWith('voice_')))
       .map(mapCustomVoice);
   } catch {
-    clearTimeout(timer);
     return [];
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -384,20 +401,38 @@ export async function createDesignedVoice(
 ): Promise<{ voice: CustomVoiceInfo; sampleAudioUrl?: string }> {
   const apiKey = getApiKey();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY が .env に設定されていません。');
+    throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
+      status: 401,
+      retryable: false,
+    });
   }
-  if (!req.prompt || !req.prompt.trim()) {
-    throw new Error('声の特徴を表すプロンプトを入力してください。');
+  if (!req.prompt || typeof req.prompt !== 'string' || !req.prompt.trim()) {
+    throw new GeminiApiError('声の特徴を表すプロンプトを入力してください。', {
+      status: 400,
+      retryable: false,
+    });
   }
 
   const prompted: Record<string, string> = { input: req.prompt.trim() };
-  if (req.baseVoice?.trim()) {
+  if (typeof req.baseVoice === 'string' && req.baseVoice.trim()) {
     prompted.base_voice = req.baseVoice.trim();
+  }
+
+  const model =
+    typeof req.model === 'string' && req.model.trim()
+      ? req.model.trim()
+      : 'gemini-3.8-flash-tts';
+  if (!MODEL_ID_RE.test(model)) {
+    throw new GeminiApiError('不正なモデルIDです。', {
+      status: 400,
+      retryable: false,
+    });
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90000);
   let res: Response;
+  let data: RawApiVoice & { error?: { message?: string } };
   try {
     res = await fetch(`${GEMINI_API_BASE}/voices`, {
       method: 'POST',
@@ -408,24 +443,45 @@ export async function createDesignedVoice(
       body: JSON.stringify({
         store: true,
         voice: {
-          model: req.model?.trim() || 'gemini-3.8-flash-tts',
+          model,
           type: 'prompted',
-          display_name: req.displayName?.trim() || 'カスタムボイス',
-          language_code: req.languageCode?.trim() || 'ja-JP',
+          display_name:
+            typeof req.displayName === 'string' && req.displayName.trim()
+              ? req.displayName.trim()
+              : 'カスタムボイス',
+          language_code:
+            typeof req.languageCode === 'string' && req.languageCode.trim()
+              ? req.languageCode.trim()
+              : 'ja-JP',
           prompted,
         },
       }),
       signal: controller.signal,
     });
+    data = (await res.json().catch(() => ({}))) as typeof data;
   } catch (err) {
+    if (isAbortError(err)) {
+      throw new GeminiApiError('Voice Design API の応答がタイムアウトしました（90秒）。', {
+        status: 408,
+        retryable: true,
+      });
+    }
+    throw new GeminiApiError(
+      `Voice Design API 接続エラー: ${err instanceof Error ? err.message : String(err)}`,
+      { status: 0, retryable: true }
+    );
+  } finally {
     clearTimeout(timer);
-    throw new Error(`Voice Design API 接続エラー: ${err instanceof Error ? err.message : String(err)}`);
   }
-  clearTimeout(timer);
 
-  const data = (await res.json()) as RawApiVoice & { error?: { message?: string } };
   if (!res.ok) {
-    throw new Error(`Voice Design API エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`);
+    throw new GeminiApiError(
+      `Voice Design API エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`,
+      {
+        status: res.status,
+        retryable: res.status === 429 || res.status >= 500,
+      }
+    );
   }
 
   const voice = mapCustomVoice(data);
@@ -442,17 +498,51 @@ export async function createDesignedVoice(
 export async function deleteCustomVoice(voiceId: string): Promise<void> {
   const apiKey = getApiKey();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY が .env に設定されていません。');
+    throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
+      status: 401,
+      retryable: false,
+    });
   }
-  if (!/^voice_[a-zA-Z0-9_-]+$/.test(voiceId)) {
-    throw new Error('不正なカスタムボイスIDです。');
+  if (!CUSTOM_VOICE_ID_RE.test(voiceId)) {
+    throw new GeminiApiError('不正なカスタムボイスIDです。', {
+      status: 400,
+      retryable: false,
+    });
   }
-  const res = await fetch(`${GEMINI_API_BASE}/voices/${encodeURIComponent(voiceId)}`, {
-    method: 'DELETE',
-    headers: { 'x-goog-api-key': apiKey },
-  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  let res: Response;
+  let data: { error?: { message?: string } };
+  try {
+    res = await fetch(`${GEMINI_API_BASE}/voices/${encodeURIComponent(voiceId)}`, {
+      method: 'DELETE',
+      headers: { 'x-goog-api-key': apiKey },
+      signal: controller.signal,
+    });
+    data = res.ok ? {} : ((await res.json().catch(() => ({}))) as typeof data);
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw new GeminiApiError('カスタムボイス削除APIがタイムアウトしました。', {
+        status: 408,
+        retryable: true,
+      });
+    }
+    throw new GeminiApiError(
+      `カスタムボイス削除接続エラー: ${err instanceof Error ? err.message : String(err)}`,
+      { status: 0, retryable: true }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    throw new Error(`カスタムボイス削除エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`);
+    throw new GeminiApiError(
+      `カスタムボイス削除エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`,
+      {
+        status: res.status,
+        retryable: res.status === 429 || res.status >= 500,
+      }
+    );
   }
 }

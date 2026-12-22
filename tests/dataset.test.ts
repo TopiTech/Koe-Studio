@@ -22,6 +22,7 @@ import {
   ITA_CORPUS,
   ITA_EMOTION_CORPUS,
   ITA_RECITATION_CORPUS,
+  isValidCorpusPresetId,
   parseCustomCorpusLines,
   resolveCorpusEntries,
 } from '../shared/corpus/ita';
@@ -98,6 +99,17 @@ describe('ITA corpus & custom corpus parsing', () => {
     expect(appended).toHaveLength(21);
     expect(appended[20].id).toBe('EMOTION100_001_2');
   });
+
+  it('strips UTF-8 BOM, caps long IDs, escapes Windows reserved names, and validates corpus presets', () => {
+    const longId = 'A'.repeat(80);
+    const parsed = parseCustomCorpusLines(
+      `\uFEFF# BOM付きコメント\nCON:予約語テスト1\nnul:予約語テスト2\n${longId}:長大IDテスト`
+    );
+    expect(parsed.map((e) => e.id)).toEqual(['utt_CON', 'utt_nul', 'A'.repeat(64)]);
+    expect(isValidCorpusPresetId('ita-all-424')).toBe(true);
+    expect(isValidCorpusPresetId('custom')).toBe(true);
+    expect(isValidCorpusPresetId('invalid-corpus')).toBe(false);
+  });
 });
 
 describe('datasetFormats', () => {
@@ -121,6 +133,9 @@ describe('datasetFormats', () => {
     expect(sanitizeSpeakerSlug('日本語プリセット', 'Kore')).toBe('Kore');
     expect(sanitizeSpeakerSlug('My Voice!! 01', 'Kore')).toBe('My_Voice_01');
     expect(sanitizeSpeakerSlug('日本語のみ', '日本語のみ')).toBe('speaker');
+    expect(sanitizeSpeakerSlug('CON', 'Kore')).toBe('spk_CON');
+    expect(sanitizeSpeakerSlug('nul', 'Kore')).toBe('spk_nul');
+    expect(sanitizeSpeakerSlug('COM1', 'Kore')).toBe('spk_COM1');
     expect(sanitizeListText('a|b\nc\td')).toBe('a｜b c d');
   });
 
@@ -287,6 +302,38 @@ describe('audio post-processing, concat, and ffmpeg resampling', () => {
     expect(meta44.sampleRate).toBe(44100);
     expect(wav44.readUInt32LE(4)).toBe(wav44.length - 8);
   });
+
+  it('inspects WAV with extra chunk before fmt and validates resample args/abort', async () => {
+    const junkBody = Buffer.alloc(10, 0);
+    const junkChunk = Buffer.alloc(8 + junkBody.length);
+    junkChunk.write('JUNK', 0, 'ascii');
+    junkChunk.writeUInt32LE(junkBody.length, 4);
+    junkBody.copy(junkChunk, 8);
+
+    const baseWav = makeSineWav({ sampleRate: 16000, durationSec: 0.5, amplitude: 8000 });
+    const restChunks = baseWav.subarray(12);
+    const customWav = Buffer.concat([Buffer.alloc(12), junkChunk, restChunks]);
+    customWav.write('RIFF', 0, 'ascii');
+    customWav.writeUInt32LE(customWav.length - 8, 4);
+    customWav.write('WAVE', 8, 'ascii');
+
+    const extracted = extractPcmFromWav(customWav);
+    expect(extracted.sampleRate).toBe(16000);
+    expect(extracted.channels).toBe(1);
+    expect(extracted.bitDepth).toBe(16);
+
+    const { normalizeGeminiAudioToWav } = await import('../server/audio');
+    const inspected = normalizeGeminiAudioToWav(customWav, 'audio/wav');
+    expect(inspected.sampleRate).toBe(16000);
+    expect(inspected.durationSec).toBe(0.5);
+
+    await expect(resampleWavWithFfmpeg(baseWav, 0)).rejects.toThrow();
+    const ac = new AbortController();
+    ac.abort();
+    await expect(resampleWavWithFfmpeg(baseWav, 24000, ac.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+  });
 });
 
 describe('parseGeminiErrorResponse', () => {
@@ -355,6 +402,34 @@ describe('zip writer', () => {
     const gotWav = await fs.readFile(path.join(extractDir, 'dataset', 'wavs', '001.wav'));
     expect(gotText.equals(textBytes)).toBe(true);
     expect(gotWav.equals(wav)).toBe(true);
+  });
+
+  it('rejects invalid ZIP entry names and fails promptly when output stream closes', async () => {
+    await expect(
+      createZipBuffer([{ name: './bad.txt', data: Buffer.from('x') }])
+    ).rejects.toThrow();
+    await expect(
+      createZipBuffer([{ name: '../bad.txt', data: Buffer.from('x') }])
+    ).rejects.toThrow();
+    await expect(
+      createZipBuffer([{ name: '/abs.txt', data: Buffer.from('x') }])
+    ).rejects.toThrow();
+    await expect(
+      createZipBuffer([{ name: 'bad\x00name.txt', data: Buffer.from('x') }])
+    ).rejects.toThrow();
+
+    const { Writable } = await import('node:stream');
+    const { writeZipToStream } = await import('../server/zip');
+    const sink = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _enc, _cb) {
+        // Never call _cb so backpressure triggers; destroy shortly after
+      },
+    });
+    setTimeout(() => sink.destroy(new Error('client disconnected')), 20);
+    await expect(
+      writeZipToStream([{ name: 'big.bin', data: Buffer.alloc(1024) }], sink)
+    ).rejects.toThrow();
   });
 });
 
@@ -605,6 +680,72 @@ describe('DatasetJobManager', () => {
     await managerCancel.waitForJob(slowJob.id);
     expect(managerCancel.getJob(slowJob.id)?.status).toBe('cancelled');
   });
+
+  it('handles corrupt WAV from generator without crashing, rejects retry on cancelled job, and prevents delete resurrection', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-hardening-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Single', mode: 'single', voiceName: 'Kore' });
+
+    const badWavManager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async () => ({
+        wav: {
+          buffer: Buffer.from('not-a-valid-wav'),
+          durationSec: 0,
+          sampleRate: 24000,
+          channels: 1,
+          bitDepth: 16,
+        },
+        compiledStyle: 'natural',
+        latencyMs: 10,
+      }),
+    });
+
+    const badJob = await badWavManager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '壊れた音声',
+      minIntervalMs: 0,
+    });
+    const badResult = await badWavManager.waitForJob(badJob.id);
+    expect(badResult?.status).toBe('failed');
+    expect(badResult?.stats.failed).toBe(1);
+
+    await badWavManager.cancelJob(badJob.id);
+    await expect(badWavManager.retryJob(badJob.id, 'failed')).rejects.toThrow('中止されたジョブ');
+
+    const slowManager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async (_req, opts) =>
+        new Promise((_, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    });
+    const toDelete = await slowManager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '削除対象',
+      minIntervalMs: 0,
+    });
+    const [deleted] = await Promise.all([
+      slowManager.deleteJob(toDelete.id),
+      slowManager.pauseJob(toDelete.id).catch(() => null),
+    ]);
+    expect(deleted).toBe(true);
+    expect(slowManager.getJob(toDelete.id)).toBeNull();
+    const jobDirExists = await fs
+      .access(path.join(tmp, 'data', 'datasets', toDelete.id))
+      .then(() => true)
+      .catch(() => false);
+    expect(jobDirExists).toBe(false);
+  });
 });
 
 describe('API integration (/api/datasets)', () => {
@@ -760,6 +901,55 @@ describe('API integration (/api/datasets)', () => {
       const manifest = JSON.parse(await fs.readFile(path.join(root, 'manifest.json'), 'utf8'));
       expect(manifest.stats.includedCount).toBe(2);
       expect(manifest.selectedFormats).toEqual(['sbv2', 'gpt-sovits', 'piper', 'coeiroink', 'rvc']);
+
+      // Invalid JSON body returns JSON 400 without HTML stack trace
+      const badJsonRes = await fetch(`${baseUrl}/api/datasets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid json',
+      });
+      expect(badJsonRes.status).toBe(400);
+      expect(badJsonRes.headers.get('content-type')).toContain('application/json');
+      expect(badJsonRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+      // Unknown API route returns JSON 404
+      const notFoundRes = await fetch(`${baseUrl}/api/nonexistent`);
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get('content-type')).toContain('application/json');
+
+      // Invalid corpusPreset rejected with 400
+      const badCorpusRes = await fetch(`${baseUrl}/api/datasets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          presetId: singlePreset.id,
+          formats: ['sbv2'],
+          corpusPreset: 'unknown-corpus',
+        }),
+      });
+      expect(badCorpusRes.status).toBe(400);
+
+      // Invalid retry scope rejected with 400
+      const badScopeRes = await fetch(`${baseUrl}/api/datasets/${job.id}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'all' }),
+      });
+      expect(badScopeRes.status).toBe(400);
+
+      // Invalid download format rejected with 400
+      const badFormatDl = await fetch(`${baseUrl}/api/datasets/${job.id}/download?formats=invalid`);
+      expect(badFormatDl.status).toBe(400);
+
+      // Cancelled job cannot be retried via API
+      const cancelRes = await fetch(`${baseUrl}/api/datasets/${job.id}/cancel`, { method: 'POST' });
+      expect(cancelRes.status).toBe(200);
+      const retryCancelledRes = await fetch(`${baseUrl}/api/datasets/${job.id}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'failed' }),
+      });
+      expect(retryCancelledRes.status).toBe(400);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

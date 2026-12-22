@@ -479,6 +479,17 @@ export const CORPUS_PRESET_OPTIONS: CorpusPresetOption[] = [
   },
 ];
 
+export const CORPUS_PRESET_IDS: readonly CorpusPresetId[] = CORPUS_PRESET_OPTIONS.map(
+  (opt) => opt.id
+);
+
+export function isValidCorpusPresetId(value: string): value is CorpusPresetId {
+  return CORPUS_PRESET_IDS.some((id) => id === value);
+}
+
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const MAX_CORPUS_ID_LENGTH = 64;
+
 function makeUniqueId(baseId: string, usedIds: Set<string>): string {
   if (!usedIds.has(baseId)) {
     usedIds.add(baseId);
@@ -495,7 +506,7 @@ function makeUniqueId(baseId: string, usedIds: Set<string>): string {
 
 export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): CorpusEntry[] {
   const usedIds = new Set<string>(existingIds ? [...existingIds] : []);
-  const lines = raw.split(/\r?\n/);
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
   const entries: CorpusEntry[] = [];
   let autoIndex = 1;
 
@@ -507,7 +518,10 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
     let id: string;
     let text: string;
     if (match) {
-      id = match[1].trim();
+      id = match[1].trim().slice(0, MAX_CORPUS_ID_LENGTH);
+      if (WINDOWS_RESERVED_NAME_RE.test(id)) {
+        id = `utt_${id}`;
+      }
       text = match[2].trim();
     } else {
       id = `CUSTOM_${String(autoIndex).padStart(3, '0')}`;

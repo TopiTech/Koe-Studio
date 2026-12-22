@@ -32,6 +32,9 @@ export function PresetSidebar({
         p.name.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
         p.voiceName.toLowerCase().includes(q) ||
+        p.speakers.some(
+          (s) => s.voiceName.toLowerCase().includes(q) || s.label.toLowerCase().includes(q)
+        ) ||
         p.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
@@ -112,6 +115,8 @@ export function PresetSidebar({
                     type="button"
                     className={`star-btn ${preset.favorite ? 'fav' : ''}`}
                     title={preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}
+                    aria-label={`${preset.name} を${preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}`}
+                    aria-pressed={preset.favorite}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleFavorite(preset);

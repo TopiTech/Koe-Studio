@@ -9,7 +9,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { DATASET_FORMAT_CATALOG } from '../../shared/datasetFormats';
 import type {
   DatasetFormatId,
@@ -81,12 +81,54 @@ export function DatasetJobsPanel({
     setDownloadFormatsMap((prev) => ({ ...prev, [job.id]: next }));
   };
 
-  const runAction = async (jobId: string, fn: () => Promise<unknown>, successMsg: string) => {
+  const expandedJobUpdatedAt = expandedId
+    ? jobs.find((j) => j.id === expandedId)?.updatedAt
+    : undefined;
+
+  useEffect(() => {
+    if (!expandedId || !expandedJobUpdatedAt) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    api
+      .getDatasetJob(expandedId, controller.signal)
+      .then((detail) => {
+        if (!cancelled) {
+          setDetails((prev) => ({ ...prev, [expandedId]: detail }));
+        }
+      })
+      .catch(() => {
+        // Ignore abort/transient refresh failures while polling
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [expandedId, expandedJobUpdatedAt]);
+
+  const runAction = async (
+    jobId: string,
+    fn: () => Promise<unknown>,
+    successMsg: string,
+    opts?: { isDelete?: boolean }
+  ) => {
     setBusyId(jobId);
     try {
       await fn();
+      if (opts?.isDelete) {
+        if (expandedId === jobId) setExpandedId(null);
+        setDetails((prev) => {
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+        setDownloadFormatsMap((prev) => {
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+      }
       await onRefresh();
-      if (expandedId === jobId) {
+      if (!opts?.isDelete && expandedId === jobId) {
         const detail = await api.getDatasetJob(jobId).catch(() => null);
         if (detail) {
           setDetails((prev) => ({ ...prev, [jobId]: detail }));
@@ -113,7 +155,7 @@ export function DatasetJobsPanel({
     } catch (err) {
       onError(err instanceof Error ? err.message : '詳細の取得に失敗しました');
     } finally {
-      setLoadingDetail(null);
+      setLoadingDetail((prev) => (prev === jobId ? null : prev));
     }
   };
 
@@ -239,7 +281,7 @@ export function DatasetJobsPanel({
                 </>
               )}
 
-              {!isActive && stats.failed > 0 && (
+              {!isActive && job.status !== 'cancelled' && stats.failed > 0 && (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -257,7 +299,7 @@ export function DatasetJobsPanel({
                 </button>
               )}
 
-              {!isActive && stats.flagged > 0 && (
+              {!isActive && job.status !== 'cancelled' && stats.flagged > 0 && (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -296,11 +338,9 @@ export function DatasetJobsPanel({
                   }
                   runAction(
                     job.id,
-                    async () => {
-                      await api.deleteDatasetJob(job.id);
-                      if (expandedId === job.id) setExpandedId(null);
-                    },
-                    'ジョブを削除しました'
+                    () => api.deleteDatasetJob(job.id),
+                    'ジョブを削除しました',
+                    { isDelete: true }
                   );
                 }}
               >
@@ -333,6 +373,7 @@ export function DatasetJobsPanel({
                 </div>
                 <a
                   className={`btn btn-primary btn-sm ${dlFormats.length === 0 ? 'btn-link-disabled' : ''}`}
+                  download={`${job.options.speakerSlug}.zip`}
                   href={
                     dlFormats.length > 0
                       ? api.getDatasetDownloadUrl(

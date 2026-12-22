@@ -2,13 +2,139 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createStarterPresets, DEFAULT_CONTROLS } from '../shared/catalog';
-import type { TakeRecord, VoicePreset } from '../shared/types';
+import { clampSlider } from '../shared/promptCompiler';
+import type { SpeakerSlot, TakeRecord, VoiceControls, VoicePreset } from '../shared/types';
+import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
+
+const DEFAULT_SPEAKERS: SpeakerSlot[] = [
+  { id: 's1', label: '話者A', voiceName: 'Kore', styleNote: '' },
+  { id: 's2', label: '話者B', voiceName: 'Puck', styleNote: '' },
+];
+
+const DEFAULT_MODEL = 'gemini-3.8-flash-tts';
+const DEFAULT_VOICE = 'Kore';
+const DEFAULT_SAMPLE_TEXT = 'こんにちは。声のプリセットをテストしています。';
+const MAX_TAKES = 50;
+
+function sanitizeTemperature(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, Math.min(2, Number(value.toFixed(2))));
+  }
+  return fallback;
+}
+
+function sanitizeTags(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  return value
+    .filter((tag): tag is string => typeof tag === 'string')
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+function sanitizeSpeakers(value: unknown, fallback: SpeakerSlot[]): SpeakerSlot[] {
+  if (!Array.isArray(value) || value.length < 2) {
+    return fallback.map((s) => ({ ...s }));
+  }
+  const result: SpeakerSlot[] = [];
+  for (let i = 0; i < 2; i++) {
+    const raw = value[i];
+    const fb = fallback[i] ?? DEFAULT_SPEAKERS[i];
+    if (!isPlainObject(raw)) {
+      result.push({ ...fb });
+      continue;
+    }
+    result.push({
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fb.id,
+      label: typeof raw.label === 'string' ? raw.label : fb.label,
+      voiceName:
+        typeof raw.voiceName === 'string' && raw.voiceName.trim()
+          ? raw.voiceName.trim()
+          : fb.voiceName,
+      styleNote: typeof raw.styleNote === 'string' ? raw.styleNote : fb.styleNote,
+    });
+  }
+  return result;
+}
+
+function sanitizeControls(value: unknown, base: VoiceControls): VoiceControls {
+  if (!isPlainObject(value)) {
+    return { ...base, emotions: [...base.emotions] };
+  }
+  const emotions = Array.isArray(value.emotions)
+    ? value.emotions.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+    : [...base.emotions];
+
+  return {
+    pace:
+      typeof value.pace === 'number' ? clampSlider(value.pace, -2, 2) : clampSlider(base.pace, -2, 2),
+    pitchTone:
+      typeof value.pitchTone === 'number'
+        ? clampSlider(value.pitchTone, -2, 2)
+        : clampSlider(base.pitchTone, -2, 2),
+    energy:
+      typeof value.energy === 'number'
+        ? clampSlider(value.energy, -2, 2)
+        : clampSlider(base.energy, -2, 2),
+    expressiveness:
+      typeof value.expressiveness === 'number'
+        ? clampSlider(value.expressiveness, -2, 2)
+        : clampSlider(base.expressiveness, -2, 2),
+    intimacy:
+      typeof value.intimacy === 'number'
+        ? clampSlider(value.intimacy, -1, 1)
+        : clampSlider(base.intimacy, -1, 1),
+    emotions,
+    role: typeof value.role === 'string' ? value.role : base.role,
+    accent: typeof value.accent === 'string' ? value.accent : base.accent,
+    customStyle: typeof value.customStyle === 'string' ? value.customStyle : base.customStyle,
+  };
+}
+
+function buildPresetFromInput(
+  input: Record<string, unknown>,
+  id: string,
+  defaultName: string,
+  createdAt: string,
+  updatedAt: string
+): VoicePreset {
+  return {
+    id,
+    name:
+      typeof input.name === 'string' && input.name.trim() ? input.name.trim() : defaultName,
+    description: typeof input.description === 'string' ? input.description.trim() : '',
+    tags: sanitizeTags(input.tags, []),
+    favorite: Boolean(input.favorite),
+    model:
+      typeof input.model === 'string' && input.model.trim() ? input.model.trim() : DEFAULT_MODEL,
+    mode: input.mode === 'multi' ? 'multi' : 'single',
+    voiceName:
+      typeof input.voiceName === 'string' && input.voiceName.trim()
+        ? input.voiceName.trim()
+        : DEFAULT_VOICE,
+    speakers: sanitizeSpeakers(input.speakers, DEFAULT_SPEAKERS),
+    temperature: sanitizeTemperature(input.temperature, 0.7),
+    useTemperature: input.useTemperature !== false,
+    controls: sanitizeControls(input.controls, DEFAULT_CONTROLS),
+    useManualStyleOverride: Boolean(input.useManualStyleOverride),
+    manualStyleOverride:
+      typeof input.manualStyleOverride === 'string' ? input.manualStyleOverride : '',
+    sampleText:
+      typeof input.sampleText === 'string' && input.sampleText.length > 0
+        ? input.sampleText
+        : DEFAULT_SAMPLE_TEXT,
+    createdAt,
+    updatedAt,
+  };
+}
 
 export class LocalStore {
   private readonly dataDir: string;
   private readonly presetsPath: string;
   private readonly historyPath: string;
   private readonly audioDir: string;
+  private initPromise: Promise<void> | null = null;
+  private presetsQueue: Promise<void> = Promise.resolve();
+  private historyQueue: Promise<void> = Promise.resolve();
 
   constructor(baseDir: string) {
     this.dataDir = path.join(baseDir, 'data');
@@ -18,183 +144,260 @@ export class LocalStore {
   }
 
   async ensureInitialized(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.doInitialize().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async doInitialize(): Promise<void> {
     await fs.mkdir(this.audioDir, { recursive: true });
     try {
       await fs.access(this.presetsPath);
     } catch {
       const starters = createStarterPresets();
-      await this.writeJson(this.presetsPath, starters);
+      await writeJsonAtomic(this.presetsPath, starters);
     }
     try {
       await fs.access(this.historyPath);
     } catch {
-      await this.writeJson(this.historyPath, []);
+      await writeJsonAtomic(this.historyPath, []);
     }
   }
 
-  private async writeJson(filePath: string, data: unknown): Promise<void> {
-    const tmp = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
-    await fs.rename(tmp, filePath);
+  private runWithPresetsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.presetsQueue.then(fn, fn);
+    this.presetsQueue = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
+  }
+
+  private runWithHistoryLock<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.historyQueue.then(fn, fn);
+    this.historyQueue = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
+  }
+
+  private async readPresetsUnlocked(): Promise<VoicePreset[]> {
+    await this.ensureInitialized();
+    const raw = await fs.readFile(this.presetsPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as VoicePreset[]) : [];
+  }
+
+  private async readTakesUnlocked(): Promise<TakeRecord[]> {
+    await this.ensureInitialized();
+    const raw = await fs.readFile(this.historyPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as TakeRecord[]) : [];
   }
 
   async listPresets(): Promise<VoicePreset[]> {
-    await this.ensureInitialized();
-    const raw = await fs.readFile(this.presetsPath, 'utf8');
-    const parsed = JSON.parse(raw) as VoicePreset[];
-    return Array.isArray(parsed) ? parsed : [];
+    return this.runWithPresetsLock(() => this.readPresetsUnlocked());
   }
 
-  async createPreset(input: Partial<VoicePreset>): Promise<VoicePreset> {
-    const presets = await this.listPresets();
-    const now = new Date().toISOString();
-    const preset: VoicePreset = {
-      id: input.id?.trim() || `preset-${crypto.randomUUID().slice(0, 8)}`,
-      name: input.name?.trim() || '新しい声プリセット',
-      description: input.description?.trim() || '',
-      tags: Array.isArray(input.tags) ? input.tags.filter(Boolean) : [],
-      favorite: Boolean(input.favorite),
-      model: input.model || 'gemini-3.8-flash-tts',
-      mode: input.mode === 'multi' ? 'multi' : 'single',
-      voiceName: input.voiceName || 'Kore',
-      speakers:
-        Array.isArray(input.speakers) && input.speakers.length >= 2
-          ? input.speakers.slice(0, 2)
-          : [
-              { id: 's1', label: '話者A', voiceName: 'Kore', styleNote: '' },
-              { id: 's2', label: '話者B', voiceName: 'Puck', styleNote: '' },
-            ],
-      temperature: typeof input.temperature === 'number' ? input.temperature : 0.7,
-      useTemperature: input.useTemperature !== false,
-      controls: { ...DEFAULT_CONTROLS, ...(input.controls || {}) },
-      useManualStyleOverride: Boolean(input.useManualStyleOverride),
-      manualStyleOverride: input.manualStyleOverride || '',
-      sampleText: input.sampleText || 'こんにちは。声のプリセットをテストしています。',
-      createdAt: now,
-      updatedAt: now,
-    };
+  async createPreset(input: unknown): Promise<VoicePreset> {
+    if (!isPlainObject(input)) {
+      throw new Error('プリセットデータはオブジェクトである必要があります。');
+    }
+    return this.runWithPresetsLock(async () => {
+      const presets = await this.readPresetsUnlocked();
+      const existingIds = new Set(presets.map((p) => p.id));
+      const now = new Date().toISOString();
 
-    presets.unshift(preset);
-    await this.writeJson(this.presetsPath, presets);
-    return preset;
-  }
-
-  async updatePreset(id: string, patch: Partial<VoicePreset>): Promise<VoicePreset | null> {
-    const presets = await this.listPresets();
-    const idx = presets.findIndex((p) => p.id === id);
-    if (idx === -1) return null;
-
-    const existing = presets[idx];
-    const updated: VoicePreset = {
-      ...existing,
-      ...patch,
-      id: existing.id,
-      controls: patch.controls ? { ...existing.controls, ...patch.controls } : existing.controls,
-      createdAt: existing.createdAt,
-      updatedAt: new Date().toISOString(),
-    };
-    presets[idx] = updated;
-    await this.writeJson(this.presetsPath, presets);
-    return updated;
-  }
-
-  async deletePreset(id: string): Promise<boolean> {
-    const presets = await this.listPresets();
-    const next = presets.filter((p) => p.id !== id);
-    if (next.length === presets.length) return false;
-    await this.writeJson(this.presetsPath, next);
-    return true;
-  }
-
-  async importPresets(incoming: Partial<VoicePreset>[], replace = false): Promise<VoicePreset[]> {
-    const existing = replace ? [] : await this.listPresets();
-    const existingIds = new Set(existing.map((p) => p.id));
-    const now = new Date().toISOString();
-
-    const imported: VoicePreset[] = incoming.map((item) => {
-      let id = item.id?.trim() || `preset-${crypto.randomUUID().slice(0, 8)}`;
+      let id =
+        typeof input.id === 'string' && input.id.trim()
+          ? input.id.trim()
+          : `preset-${crypto.randomUUID().slice(0, 8)}`;
       if (existingIds.has(id)) {
         id = `preset-${crypto.randomUUID().slice(0, 8)}`;
       }
-      existingIds.add(id);
-      return {
-        id,
-        name: item.name?.trim() || 'インポート済みプリセット',
-        description: item.description?.trim() || '',
-        tags: Array.isArray(item.tags) ? item.tags.filter(Boolean) : [],
-        favorite: Boolean(item.favorite),
-        model: item.model || 'gemini-3.8-flash-tts',
-        mode: item.mode === 'multi' ? 'multi' : 'single',
-        voiceName: item.voiceName || 'Kore',
-        speakers:
-          Array.isArray(item.speakers) && item.speakers.length >= 2
-            ? item.speakers.slice(0, 2)
-            : [
-                { id: 's1', label: '話者A', voiceName: 'Kore', styleNote: '' },
-                { id: 's2', label: '話者B', voiceName: 'Puck', styleNote: '' },
-              ],
-        temperature: typeof item.temperature === 'number' ? item.temperature : 0.7,
-        useTemperature: item.useTemperature !== false,
-        controls: { ...DEFAULT_CONTROLS, ...(item.controls || {}) },
-        useManualStyleOverride: Boolean(item.useManualStyleOverride),
-        manualStyleOverride: item.manualStyleOverride || '',
-        sampleText: item.sampleText || 'こんにちは。声のプリセットをテストしています。',
-        createdAt: item.createdAt || now,
-        updatedAt: now,
-      };
-    });
 
-    const merged = [...imported, ...existing];
-    await this.writeJson(this.presetsPath, merged);
-    return merged;
+      const preset = buildPresetFromInput(input, id, '新しい声プリセット', now, now);
+      presets.unshift(preset);
+      await writeJsonAtomic(this.presetsPath, presets);
+      return preset;
+    });
+  }
+
+  async updatePreset(id: string, patch: unknown): Promise<VoicePreset | null> {
+    if (!isPlainObject(patch)) {
+      throw new Error('更新データはオブジェクトである必要があります。');
+    }
+    return this.runWithPresetsLock(async () => {
+      const presets = await this.readPresetsUnlocked();
+      const idx = presets.findIndex((p) => p.id === id);
+      if (idx === -1) return null;
+
+      const existing = presets[idx];
+      const updated: VoicePreset = {
+        id: existing.id,
+        name:
+          typeof patch.name === 'string' && patch.name.trim()
+            ? patch.name.trim()
+            : existing.name,
+        description:
+          typeof patch.description === 'string'
+            ? patch.description.trim()
+            : existing.description,
+        tags: patch.tags !== undefined ? sanitizeTags(patch.tags, existing.tags) : [...existing.tags],
+        favorite: typeof patch.favorite === 'boolean' ? patch.favorite : existing.favorite,
+        model:
+          typeof patch.model === 'string' && patch.model.trim()
+            ? patch.model.trim()
+            : existing.model,
+        mode:
+          patch.mode === 'multi' || patch.mode === 'single' ? patch.mode : existing.mode,
+        voiceName:
+          typeof patch.voiceName === 'string' && patch.voiceName.trim()
+            ? patch.voiceName.trim()
+            : existing.voiceName,
+        speakers:
+          patch.speakers !== undefined
+            ? sanitizeSpeakers(patch.speakers, existing.speakers)
+            : existing.speakers.map((s) => ({ ...s })),
+        temperature:
+          patch.temperature !== undefined
+            ? sanitizeTemperature(patch.temperature, existing.temperature)
+            : existing.temperature,
+        useTemperature:
+          typeof patch.useTemperature === 'boolean'
+            ? patch.useTemperature
+            : existing.useTemperature,
+        controls:
+          patch.controls !== undefined
+            ? sanitizeControls(patch.controls, existing.controls)
+            : { ...existing.controls, emotions: [...existing.controls.emotions] },
+        useManualStyleOverride:
+          typeof patch.useManualStyleOverride === 'boolean'
+            ? patch.useManualStyleOverride
+            : existing.useManualStyleOverride,
+        manualStyleOverride:
+          typeof patch.manualStyleOverride === 'string'
+            ? patch.manualStyleOverride
+            : existing.manualStyleOverride,
+        sampleText:
+          typeof patch.sampleText === 'string' ? patch.sampleText : existing.sampleText,
+        createdAt: existing.createdAt,
+        updatedAt: new Date().toISOString(),
+      };
+
+      presets[idx] = updated;
+      await writeJsonAtomic(this.presetsPath, presets);
+      return updated;
+    });
+  }
+
+  async deletePreset(id: string): Promise<boolean> {
+    return this.runWithPresetsLock(async () => {
+      const presets = await this.readPresetsUnlocked();
+      const next = presets.filter((p) => p.id !== id);
+      if (next.length === presets.length) return false;
+      await writeJsonAtomic(this.presetsPath, next);
+      return true;
+    });
+  }
+
+  async importPresets(incoming: unknown[], replace = false): Promise<VoicePreset[]> {
+    return this.runWithPresetsLock(async () => {
+      const existing = replace ? [] : await this.readPresetsUnlocked();
+      const existingIds = new Set(existing.map((p) => p.id));
+      const now = new Date().toISOString();
+
+      const imported: VoicePreset[] = [];
+      for (const item of incoming) {
+        if (!isPlainObject(item)) {
+          throw new Error('インポート配列の要素はオブジェクトである必要があります。');
+        }
+        let id =
+          typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim()
+            : `preset-${crypto.randomUUID().slice(0, 8)}`;
+        if (existingIds.has(id)) {
+          id = `preset-${crypto.randomUUID().slice(0, 8)}`;
+        }
+        existingIds.add(id);
+
+        const createdAt =
+          typeof item.createdAt === 'string' && item.createdAt.trim() ? item.createdAt : now;
+        imported.push(
+          buildPresetFromInput(item, id, 'インポート済みプリセット', createdAt, now)
+        );
+      }
+
+      const merged = [...imported, ...existing];
+      await writeJsonAtomic(this.presetsPath, merged);
+      return merged;
+    });
   }
 
   async listTakes(): Promise<TakeRecord[]> {
-    await this.ensureInitialized();
-    const raw = await fs.readFile(this.historyPath, 'utf8');
-    const parsed = JSON.parse(raw) as TakeRecord[];
-    return Array.isArray(parsed) ? parsed : [];
+    return this.runWithHistoryLock(() => this.readTakesUnlocked());
   }
 
   async saveTake(
     record: Omit<TakeRecord, 'id' | 'createdAt' | 'audioUrl' | 'byteLength'>,
     wavBuffer: Buffer
   ): Promise<TakeRecord> {
-    await this.ensureInitialized();
-    const id = `take-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const filename = `${id}.wav`;
-    await fs.writeFile(path.join(this.audioDir, filename), wavBuffer);
+    return this.runWithHistoryLock(async () => {
+      await this.ensureInitialized();
+      const id = `take-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const filename = `${id}.wav`;
+      const wavPath = path.join(this.audioDir, filename);
+      await writeFileAtomic(wavPath, wavBuffer);
 
-    const take: TakeRecord = {
-      ...record,
-      id,
-      createdAt: new Date().toISOString(),
-      audioUrl: `/api/audio/${filename}`,
-      byteLength: wavBuffer.length,
-    };
+      const take: TakeRecord = {
+        ...record,
+        id,
+        createdAt: new Date().toISOString(),
+        audioUrl: `/api/audio/${filename}`,
+        byteLength: wavBuffer.length,
+      };
 
-    const takes = await this.listTakes();
-    takes.unshift(take);
-    // Keep up to 50 recent takes; prune older audio files
-    const kept = takes.slice(0, 50);
-    const pruned = takes.slice(50);
-    for (const old of pruned) {
-      const oldName = path.basename(old.audioUrl);
-      await fs.unlink(path.join(this.audioDir, oldName)).catch(() => undefined);
-    }
-    await this.writeJson(this.historyPath, kept);
-    return take;
+      const takes = await this.readTakesUnlocked();
+      takes.unshift(take);
+      // Keep up to MAX_TAKES recent takes; prune older audio files only AFTER history.json persists
+      const kept = takes.slice(0, MAX_TAKES);
+      const pruned = takes.slice(MAX_TAKES);
+
+      try {
+        await writeJsonAtomic(this.historyPath, kept);
+      } catch (err) {
+        await fs.unlink(wavPath).catch(() => undefined);
+        throw err;
+      }
+
+      for (const old of pruned) {
+        const safePath = this.resolveAudioPath(path.basename(old.audioUrl));
+        if (safePath) {
+          await fs.unlink(safePath).catch(() => undefined);
+        }
+      }
+      return take;
+    });
   }
 
   async deleteTake(id: string): Promise<boolean> {
-    const takes = await this.listTakes();
-    const target = takes.find((t) => t.id === id);
-    if (!target) return false;
-    const next = takes.filter((t) => t.id !== id);
-    await this.writeJson(this.historyPath, next);
-    const filename = path.basename(target.audioUrl);
-    await fs.unlink(path.join(this.audioDir, filename)).catch(() => undefined);
-    return true;
+    return this.runWithHistoryLock(async () => {
+      const takes = await this.readTakesUnlocked();
+      const target = takes.find((t) => t.id === id);
+      if (!target) return false;
+      const next = takes.filter((t) => t.id !== id);
+      await writeJsonAtomic(this.historyPath, next);
+      const safePath = this.resolveAudioPath(path.basename(target.audioUrl));
+      if (safePath) {
+        await fs.unlink(safePath).catch(() => undefined);
+      }
+      return true;
+    });
   }
 
   resolveAudioPath(filename: string): string | null {

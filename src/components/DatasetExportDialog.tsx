@@ -1,6 +1,10 @@
 import { AlertTriangle, ChevronDown, ChevronUp, FileUp, Loader2, Package, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CORPUS_PRESET_OPTIONS, resolveCorpusEntries } from '../../shared/corpus/ita';
+import {
+  CORPUS_PRESET_OPTIONS,
+  isValidCorpusPresetId,
+  resolveCorpusEntries,
+} from '../../shared/corpus/ita';
 import {
   DATASET_FORMAT_CATALOG,
   DEFAULT_DATASET_FORMATS,
@@ -16,14 +20,17 @@ import type {
 } from '../../shared/types';
 
 const STORAGE_KEY_FORMATS = 'koe-studio:dataset-formats';
+const MAX_CUSTOM_TXT_BYTES = 2 * 1024 * 1024;
 
 function loadSavedFormats(): DatasetFormatId[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_FORMATS);
     if (!raw) return [...DEFAULT_DATASET_FORMATS];
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [...DEFAULT_DATASET_FORMATS];
-    const valid = parsed.filter((f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f));
+    const valid = parsed.filter(
+      (f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f)
+    );
     return valid.length > 0 ? valid : [...DEFAULT_DATASET_FORMATS];
   } catch {
     return [...DEFAULT_DATASET_FORMATS];
@@ -47,7 +54,9 @@ export function DatasetExportDialog({
 }: DatasetExportDialogProps) {
   const [selectedFormats, setSelectedFormats] = useState<DatasetFormatId[]>(() => {
     const saved = loadSavedFormats();
-    return hasFfmpeg ? saved : saved.filter((f) => f !== 'piper' && f !== 'coeiroink');
+    if (hasFfmpeg) return saved;
+    const filtered = saved.filter((f) => f !== 'piper' && f !== 'coeiroink');
+    return filtered.length > 0 ? filtered : ['sbv2', 'gpt-sovits'];
   });
   const [corpusPreset, setCorpusPreset] = useState<CorpusPresetId>('ita-all-424');
   const [customText, setCustomText] = useState('');
@@ -66,6 +75,14 @@ export function DatasetExportDialog({
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -112,14 +129,23 @@ export function DatasetExportDialog({
   const handleLoadTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_CUSTOM_TXT_BYTES) {
+      setError('テキストファイルが大きすぎます（上限 2MB）。');
+      e.target.value = '';
+      return;
+    }
     try {
       const text = await file.text();
+      if (!isMountedRef.current) return;
       setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
       if (corpusPreset !== 'custom') {
         setAppendCustom(true);
       }
+      setError(null);
     } catch {
-      setError('テキストファイルの読み込みに失敗しました。');
+      if (isMountedRef.current) {
+        setError('テキストファイルの読み込みに失敗しました。');
+      }
     } finally {
       e.target.value = '';
     }
@@ -173,9 +199,13 @@ export function DatasetExportDialog({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ジョブの作成に失敗しました。');
+      if (isMountedRef.current) {
+        setError(err instanceof Error ? err.message : 'ジョブの作成に失敗しました。');
+      }
     } finally {
-      setSubmitting(false);
+      if (isMountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -293,7 +323,12 @@ export function DatasetExportDialog({
               id="dataset-corpus-select"
               className="text-input"
               value={corpusPreset}
-              onChange={(e) => setCorpusPreset(e.target.value as CorpusPresetId)}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (isValidCorpusPresetId(next)) {
+                  setCorpusPreset(next);
+                }
+              }}
             >
               {CORPUS_PRESET_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id}>
@@ -374,6 +409,7 @@ export function DatasetExportDialog({
                       <input
                         type="range"
                         className="studio-range"
+                        aria-label="Temperature 上書き値"
                         min={0}
                         max={2}
                         step={0.05}
@@ -415,7 +451,13 @@ export function DatasetExportDialog({
                       max={60000}
                       step={250}
                       value={minIntervalMs}
-                      onChange={(e) => setMinIntervalMs(Math.max(0, Number(e.target.value) || 0))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const clamped = Number.isFinite(raw)
+                          ? Math.max(0, Math.min(60000, Math.floor(raw)))
+                          : 0;
+                        setMinIntervalMs(clamped);
+                      }}
                     />
                   </div>
 
@@ -428,7 +470,9 @@ export function DatasetExportDialog({
                         id="dataset-sbv2-rate"
                         className="text-input mono"
                         value={sbv2SampleRate}
-                        onChange={(e) => setSbv2SampleRate(Number(e.target.value) as 24000 | 44100)}
+                        onChange={(e) =>
+                          setSbv2SampleRate(Number(e.target.value) === 44100 ? 44100 : 24000)
+                        }
                       >
                         <option value={24000}>24kHz</option>
                         <option value={44100} disabled={!hasFfmpeg}>
@@ -444,9 +488,10 @@ export function DatasetExportDialog({
                         id="dataset-rvc-rate"
                         className="text-input mono"
                         value={rvcSampleRate}
-                        onChange={(e) =>
-                          setRvcSampleRate(Number(e.target.value) as 24000 | 40000 | 48000)
-                        }
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          setRvcSampleRate(raw === 40000 || raw === 48000 ? raw : 24000);
+                        }}
                       >
                         <option value={24000}>24kHz</option>
                         <option value={40000} disabled={!hasFfmpeg}>

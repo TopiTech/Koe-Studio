@@ -19,6 +19,20 @@ function formatTime(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}.${tenth}`;
 }
 
+function getAudioContextCtor(): (new () => AudioContext) | null {
+  if (typeof window === 'undefined') return null;
+  if (typeof window.AudioContext === 'function') {
+    return window.AudioContext;
+  }
+  if ('webkitAudioContext' in window) {
+    const candidate = (window as { webkitAudioContext?: unknown }).webkitAudioContext;
+    if (typeof candidate === 'function') {
+      return candidate as new () => AudioContext;
+    }
+  }
+  return null;
+}
+
 export function WaveformPlayer({
   audioUrl,
   title,
@@ -34,26 +48,55 @@ export function WaveformPlayer({
   const [speedIdx, setSpeedIdx] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [canvasRevision, setCanvasRevision] = useState(0);
+  const speedRef = useRef(SPEEDS[1]);
+
+  useEffect(() => {
+    speedRef.current = SPEEDS[speedIdx];
+  }, [speedIdx]);
+
+  // Observe canvas container resize so waveform stays sharp
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      setCanvasRevision((v) => v + 1);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   // Decode audio peaks for waveform canvas
   useEffect(() => {
+    setCurrentTime(0);
+    setDuration(0);
+    setPlaying(false);
+    setAudioError(null);
+
     if (!audioUrl) {
       setPeaks([]);
-      setCurrentTime(0);
-      setDuration(0);
-      setPlaying(false);
       return;
     }
 
+    const controller = new AbortController();
     let cancelled = false;
     (async () => {
+      let ctx: AudioContext | null = null;
       try {
-        const res = await fetch(audioUrl);
+        const res = await fetch(audioUrl, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         const arrayBuf = await res.arrayBuffer();
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const ctx = new AudioCtx();
+        if (cancelled) return;
+        const AudioCtx = getAudioContextCtor();
+        if (!AudioCtx) {
+          setPeaks([]);
+          return;
+        }
+        ctx = new AudioCtx();
         const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
-        await ctx.close();
         if (cancelled) return;
 
         const channel = decoded.getChannelData(0);
@@ -76,11 +119,16 @@ export function WaveformPlayer({
         if (!cancelled) {
           setPeaks([]);
         }
+      } finally {
+        if (ctx) {
+          await ctx.close().catch(() => undefined);
+        }
       }
     })();
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [audioUrl]);
 
@@ -90,7 +138,7 @@ export function WaveformPlayer({
     const el = audioRef.current;
     if (!el) return;
     el.currentTime = 0;
-    el.playbackRate = SPEEDS[speedIdx];
+    el.playbackRate = speedRef.current;
     el.play().catch(() => {
       // Browser autoplay policy may block until user interaction
     });
@@ -114,9 +162,9 @@ export function WaveformPlayer({
     const dpr = window.devicePixelRatio || 1;
     const width = canvas.clientWidth || 320;
     const height = canvas.clientHeight || 76;
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -150,13 +198,16 @@ export function WaveformPlayer({
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(headX - 1, 4, 2, height - 8);
     }
-  }, [peaks, currentTime, duration, audioUrl]);
+  }, [peaks, currentTime, duration, audioUrl, canvasRevision]);
 
   const togglePlay = () => {
     const el = audioRef.current;
     if (!el || !audioUrl) return;
     if (el.paused) {
-      el.play().catch(() => undefined);
+      setAudioError(null);
+      el.play().catch(() => {
+        setAudioError('音声の再生を開始できませんでした。');
+      });
     } else {
       el.pause();
     }
@@ -167,6 +218,7 @@ export function WaveformPlayer({
     const canvas = canvasRef.current;
     if (!el || !canvas || !duration) return;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     el.currentTime = ratio * duration;
     setCurrentTime(el.currentTime);
@@ -191,14 +243,32 @@ export function WaveformPlayer({
         title={audioUrl ? 'クリックして再生位置を移動' : '音声を生成すると波形が表示されます'}
       />
 
+      {audioError && (
+        <div style={{ fontSize: 11.5, color: '#ff9b93' }} role="alert">
+          {audioError}
+        </div>
+      )}
+
       <audio
         ref={audioRef}
         src={audioUrl || undefined}
-        onPlay={() => setPlaying(true)}
+        onPlay={() => {
+          setAudioError(null);
+          setPlaying(true);
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
+        onError={() => {
+          setPlaying(false);
+          if (audioUrl) {
+            setAudioError('音声ファイルの読み込みに失敗しました。');
+          }
+        }}
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+        onLoadedMetadata={(e) => {
+          e.currentTarget.playbackRate = speedRef.current;
+          setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0);
+        }}
       />
 
       <div className="player-controls">

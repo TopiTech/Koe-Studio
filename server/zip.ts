@@ -1,4 +1,3 @@
-import { once } from 'node:events';
 import type { Writable } from 'node:stream';
 import zlib from 'node:zlib';
 
@@ -8,14 +7,22 @@ export interface ZipEntryInput {
   mtime?: Date;
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 function normalizeEntryName(name: string): string {
+  if (CONTROL_CHAR_RE.test(name)) {
+    throw new Error(`Invalid control character in ZIP entry name: ${name}`);
+  }
   const normalized = name.replace(/\\/g, '/');
   if (!normalized || normalized.startsWith('/')) {
     throw new Error(`Invalid ZIP entry name: ${name}`);
   }
   const parts = normalized.split('/');
-  if (parts.some((p) => p === '..' || p === '')) {
+  if (parts.some((p) => p === '.' || p === '..' || p === '')) {
     throw new Error(`Invalid ZIP entry path segment: ${name}`);
+  }
+  if (Buffer.byteLength(normalized, 'utf8') > 0xffff) {
+    throw new Error(`ZIP entry name exceeds 65535 bytes: ${name}`);
   }
   return normalized;
 }
@@ -35,9 +42,35 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
 
 async function writeChunk(output: Writable, chunk: Buffer): Promise<void> {
   if (chunk.length === 0) return;
-  if (!output.write(chunk)) {
-    await once(output, 'drain');
+  if (output.destroyed || output.writableEnded) {
+    throw new Error('ZIP output stream closed unexpectedly');
   }
+  if (output.write(chunk)) {
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      output.off('drain', onDrain);
+      output.off('close', onClose);
+      output.off('error', onError);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('ZIP output stream closed while waiting for drain'));
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    output.once('drain', onDrain);
+    output.once('close', onClose);
+    output.once('error', onError);
+  });
 }
 
 interface CentralRecord {
@@ -62,6 +95,9 @@ export async function writeZipToStream(
   let offset = 0;
 
   for await (const entry of entries) {
+    if (records.length >= 0xffff) {
+      throw new Error('ZIP64 is not supported for archives exceeding 65535 entries');
+    }
     const safeName = normalizeEntryName(entry.name);
     const nameBytes = Buffer.from(safeName, 'utf8');
     const data = entry.data;
@@ -95,6 +131,9 @@ export async function writeZipToStream(
   }
 
   const centralDirStart = offset;
+  if (centralDirStart > 0xffffffff) {
+    throw new Error('ZIP64 is not supported for archives exceeding 4GB');
+  }
   let centralDirSize = 0;
 
   for (const rec of records) {
@@ -122,6 +161,10 @@ export async function writeZipToStream(
     centralDirSize += centralHeader.length + rec.nameBytes.length;
   }
 
+  if (centralDirSize > 0xffffffff) {
+    throw new Error('ZIP64 is not supported for central directory exceeding 4GB');
+  }
+
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
   eocd.writeUInt16LE(0, 4); // Number of this disk
@@ -145,7 +188,13 @@ export async function createZipBuffer(entries: Iterable<ZipEntryInput>): Promise
     stream.on('error', reject);
   });
 
-  await writeZipToStream(entries, stream);
-  stream.end();
-  return collected;
+  try {
+    await writeZipToStream(entries, stream);
+    stream.end();
+    return await collected;
+  } catch (err) {
+    stream.destroy(err instanceof Error ? err : new Error(String(err)));
+    await collected.catch(() => undefined);
+    throw err;
+  }
 }

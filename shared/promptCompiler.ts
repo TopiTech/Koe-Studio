@@ -40,6 +40,9 @@ const INTIMACY_MAP: Record<number, string> = {
 };
 
 export function clampSlider(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return Math.max(min, Math.min(max, 0));
+  }
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
@@ -52,40 +55,47 @@ export function compileStyleInstruction(
   useManualOverride = false,
   manualOverride = ''
 ): string {
-  if (useManualOverride && manualOverride.trim()) {
+  if (useManualOverride && typeof manualOverride === 'string' && manualOverride.trim()) {
     return manualOverride.trim();
   }
 
   const segments: string[] = [];
 
-  const roleOpt = ROLE_OPTIONS.find((r) => r.id === controls.role);
+  const roleId = typeof controls?.role === 'string' ? controls.role : '';
+  const roleOpt = ROLE_OPTIONS.find((r) => r.id === roleId);
   if (roleOpt && roleOpt.promptEn) {
     segments.push(`Role: ${roleOpt.promptEn}`);
   }
 
-  const emotionPrompts = controls.emotions
+  const emotions = Array.isArray(controls?.emotions) ? controls.emotions : [];
+  const emotionPrompts = emotions
+    .filter((id): id is string => typeof id === 'string')
     .map((id) => EMOTION_OPTIONS.find((e) => e.id === id)?.promptEn)
     .filter((v): v is string => Boolean(v));
   if (emotionPrompts.length > 0) {
     segments.push(`Mood: ${emotionPrompts.join('; ')}`);
   }
 
-  segments.push(`Pace: ${PACE_MAP[clampSlider(controls.pace, -2, 2)]}`);
-  segments.push(`Tone: ${TONE_MAP[clampSlider(controls.pitchTone, -2, 2)]}`);
-  segments.push(`Energy: ${ENERGY_MAP[clampSlider(controls.energy, -2, 2)]}`);
-  segments.push(`Inflection: ${EXPRESSIVENESS_MAP[clampSlider(controls.expressiveness, -2, 2)]}`);
+  segments.push(`Pace: ${PACE_MAP[clampSlider(Number(controls?.pace ?? 0), -2, 2)]}`);
+  segments.push(`Tone: ${TONE_MAP[clampSlider(Number(controls?.pitchTone ?? 0), -2, 2)]}`);
+  segments.push(`Energy: ${ENERGY_MAP[clampSlider(Number(controls?.energy ?? 0), -2, 2)]}`);
+  segments.push(
+    `Inflection: ${EXPRESSIVENESS_MAP[clampSlider(Number(controls?.expressiveness ?? 0), -2, 2)]}`
+  );
 
-  const intimacy = clampSlider(controls.intimacy, -1, 1);
+  const intimacy = clampSlider(Number(controls?.intimacy ?? 0), -1, 1);
   if (intimacy !== 0) {
     segments.push(`Presence: ${INTIMACY_MAP[intimacy]}`);
   }
 
-  if (controls.accent.trim()) {
-    segments.push(`Accent/Diction: ${controls.accent.trim()}`);
+  const accent = typeof controls?.accent === 'string' ? controls.accent.trim() : '';
+  if (accent) {
+    segments.push(`Accent/Diction: ${accent}`);
   }
 
-  if (controls.customStyle.trim()) {
-    segments.push(`Direction: ${controls.customStyle.trim()}`);
+  const customStyle = typeof controls?.customStyle === 'string' ? controls.customStyle.trim() : '';
+  if (customStyle) {
+    segments.push(`Direction: ${customStyle}`);
   }
 
   return segments.join('. ');
@@ -96,13 +106,24 @@ export interface ParsedDialogueLine {
   text: string;
 }
 
+export function resolveSpeakerName(slot: SpeakerSlot, fallbackIndex: number): string {
+  const label = typeof slot.label === 'string' ? slot.label.trim() : '';
+  if (label) return label;
+  const id = typeof slot.id === 'string' ? slot.id.trim() : '';
+  if (id) return id;
+  return `Speaker${fallbackIndex + 1}`;
+}
+
 /**
  * Parses multi-speaker script lines formatted as "Speaker: dialogue text" (supports both : and ：).
+ * When speakers are configured, only lines matching a configured speaker label switch turns;
+ * lines like "時刻は12:30です" or "注意: テスト" attach to the previous speaker (or first speaker).
  * Continuation lines without a speaker prefix attach to the previous speaker (or first speaker).
  */
 export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): ParsedDialogueLine[] {
-  const validLabels = speakers.map((s) => s.label.trim()).filter(Boolean);
+  const validLabels = speakers.map((s, i) => resolveSpeakerName(s, i));
   const fallbackSpeaker = validLabels[0] || 'Speaker1';
+  const hasConfiguredSpeakers = validLabels.length > 0;
   const lines = script
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -112,12 +133,24 @@ export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): Pa
 
   for (const line of lines) {
     const match = line.match(/^([^:：]{1,32})[:：]\s*(.+)$/);
+    let matchedLabel: string | undefined;
+    let dialogueText = '';
+
     if (match) {
       const rawSpeaker = match[1].trim();
-      const text = match[2].trim();
-      const matchedLabel =
-        validLabels.find((l) => l.toLowerCase() === rawSpeaker.toLowerCase()) || rawSpeaker;
-      result.push({ speaker: matchedLabel, text });
+      const candidateText = match[2].trim();
+      const found = validLabels.find((l) => l.toLowerCase() === rawSpeaker.toLowerCase());
+      if (found) {
+        matchedLabel = found;
+        dialogueText = candidateText;
+      } else if (!hasConfiguredSpeakers) {
+        matchedLabel = rawSpeaker;
+        dialogueText = candidateText;
+      }
+    }
+
+    if (matchedLabel !== undefined) {
+      result.push({ speaker: matchedLabel, text: dialogueText });
     } else if (result.length > 0) {
       result[result.length - 1].text += `\n${line}`;
     } else {
@@ -137,12 +170,13 @@ export function isCustomVoiceId(voiceName: string): boolean {
 }
 
 function buildVoiceConfig(voiceName: string): Record<string, unknown> {
-  if (isCustomVoiceId(voiceName)) {
-    return { voice: voiceName.trim() };
+  const trimmed = voiceName.trim();
+  if (isCustomVoiceId(trimmed)) {
+    return { voice: trimmed };
   }
   return {
     prebuiltVoiceConfig: {
-      voiceName,
+      voiceName: trimmed,
     },
   };
 }
@@ -195,20 +229,28 @@ export function buildGeminiTtsPayload(params: {
 
   if (params.mode === 'multi' && params.speakers.length >= 2) {
     const activeSpeakers = params.speakers.slice(0, 2);
+    const speakerNames = activeSpeakers.map((s, i) => resolveSpeakerName(s, i));
     speechConfig = {
       multiSpeakerVoiceConfig: {
-        speakerVoiceConfigs: activeSpeakers.map((s) => ({
-          speaker: s.label.trim() || s.id,
+        speakerVoiceConfigs: activeSpeakers.map((s, i) => ({
+          speaker: speakerNames[i],
           voiceConfig: buildVoiceConfig(s.voiceName),
         })),
       },
     };
 
-    const parsedLines = parseDialogueScript(trimmedScript, activeSpeakers);
+    const rawParsedLines = parseDialogueScript(trimmedScript, activeSpeakers);
+    const parsedLines =
+      rawParsedLines.length > 0
+        ? rawParsedLines
+        : [{ speaker: speakerNames[0], text: trimmedScript }];
 
     if (use38) {
       const styleBySpeaker = new Map(
-        activeSpeakers.map((s) => [s.label.trim().toLowerCase(), s.styleNote.trim()])
+        activeSpeakers.map((s, i) => [
+          speakerNames[i].toLowerCase(),
+          typeof s.styleNote === 'string' ? s.styleNote.trim() : '',
+        ])
       );
       contents = [
         {
@@ -227,7 +269,7 @@ export function buildGeminiTtsPayload(params: {
       ];
     } else {
       const speakerNotes = activeSpeakers
-        .map((s) => `- ${s.label}: ${s.styleNote || 'natural delivery'}`)
+        .map((s, i) => `- ${speakerNames[i]}: ${s.styleNote || 'natural delivery'}`)
         .join('\n');
       const dialogueBody = parsedLines.map((l) => `${l.speaker}: ${l.text}`).join('\n');
       const prompt = [
@@ -236,7 +278,7 @@ export function buildGeminiTtsPayload(params: {
         speakerNotes,
         '',
         '### TRANSCRIPT',
-        `TTS the following conversation between ${activeSpeakers.map((s) => s.label).join(' and ')}:`,
+        `TTS the following conversation between ${speakerNames.join(' and ')}:`,
         dialogueBody,
       ].join('\n');
       contents = [{ parts: [{ text: prompt }] }];
@@ -275,7 +317,11 @@ export function buildGeminiTtsPayload(params: {
     speechConfig,
   };
 
-  if (params.useTemperature) {
+  if (
+    params.useTemperature &&
+    typeof params.temperature === 'number' &&
+    Number.isFinite(params.temperature)
+  ) {
     generationConfig.temperature = Math.max(0, Math.min(2, Number(params.temperature.toFixed(2))));
   }
 

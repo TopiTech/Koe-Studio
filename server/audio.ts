@@ -41,24 +41,41 @@ function isWavBuffer(buf: Buffer): boolean {
 }
 
 /**
- * Parses WAV header metadata to compute accurate duration in seconds.
+ * Parses WAV header metadata by walking RIFF/WAVE subchunks to compute accurate duration.
+ * Handles extra chunks before "fmt " or "data" as well as 0xFFFFFFFF streaming chunk sizes.
  */
 function inspectWavBuffer(buf: Buffer): NormalizedWav {
-  const channels = buf.readUInt16LE(22) || 1;
-  const sampleRate = buf.readUInt32LE(24) || 24000;
-  const bitDepth = buf.readUInt16LE(34) || 16;
-
-  // Locate the "data" subchunk safely (some WAV files include extra chunks before data)
+  let channels = 1;
+  let sampleRate = 24000;
+  let bitDepth = 16;
   let dataSize = Math.max(0, buf.length - 44);
+  let foundData = false;
+
   let offset = 12;
   while (offset + 8 <= buf.length) {
     const chunkId = buf.subarray(offset, offset + 4).toString('ascii');
     const chunkSize = buf.readUInt32LE(offset + 4);
-    if (chunkId === 'data') {
-      dataSize = Math.min(chunkSize, buf.length - (offset + 8));
+    const dataStart = offset + 8;
+
+    if (chunkId === 'fmt ' && dataStart + 16 <= buf.length) {
+      channels = buf.readUInt16LE(dataStart + 2) || 1;
+      sampleRate = buf.readUInt32LE(dataStart + 4) || 24000;
+      bitDepth = buf.readUInt16LE(dataStart + 14) || 16;
+    } else if (chunkId === 'data') {
+      const available = Math.max(0, buf.length - dataStart);
+      dataSize = chunkSize === 0xffffffff || chunkSize > available ? available : chunkSize;
+      foundData = true;
       break;
     }
-    offset += 8 + chunkSize + (chunkSize % 2);
+
+    if (chunkSize === 0xffffffff) {
+      break;
+    }
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (!foundData) {
+    dataSize = 0;
   }
 
   const bytesPerSec = sampleRate * channels * (bitDepth / 8);
@@ -79,6 +96,9 @@ export function wrapPcmAsWav(
   const byteRate = sampleRate * channels * (bitDepth / 8);
   const blockAlign = channels * (bitDepth / 8);
   const dataSize = pcmBuffer.length;
+  if (dataSize > 0xffffffff - 36) {
+    throw new Error('WAV データサイズが 4GB 上限を超えています。');
+  }
 
   const header = Buffer.alloc(44);
   header.write('RIFF', 0, 'ascii');
@@ -350,20 +370,37 @@ export async function detectFfmpeg(): Promise<boolean> {
   return cachedHasFfmpeg;
 }
 
+function createAbortError(message = '処理が中断されました。'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * Resamples a WAV buffer to a mono 16-bit PCM WAV at targetSampleRate via ffmpeg.
  * Rewrites the RIFF/WAVE header cleanly to avoid 0xFFFFFFFF streaming chunk sizes.
  */
 export async function resampleWavWithFfmpeg(
   wavBuffer: Buffer,
-  targetSampleRate: number
+  targetSampleRate: number,
+  signal?: AbortSignal
 ): Promise<Buffer> {
+  if (!Number.isInteger(targetSampleRate) || targetSampleRate < 8000 || targetSampleRate > 192000) {
+    throw new Error(`不正なサンプルレートです: ${String(targetSampleRate)}`);
+  }
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const src = extractPcmFromWav(wavBuffer);
   if (src.sampleRate === targetSampleRate && src.channels === 1 && src.bitDepth === 16) {
     return wavBuffer;
   }
 
   const rawOut = await new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
     const child = spawn(
       'ffmpeg',
       [
@@ -389,10 +426,40 @@ export async function resampleWavWithFfmpeg(
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
-    const timer = setTimeout(() => {
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(buf);
+    };
+
+    const onAbort = () => {
       child.kill();
-      reject(new Error('ffmpeg リサンプリングがタイムアウトしました。'));
+      fail(createAbortError());
+    };
+
+    timer = setTimeout(() => {
+      child.kill();
+      fail(new Error('ffmpeg リサンプリングがタイムアウトしました。'));
     }, 30000);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
@@ -400,17 +467,15 @@ export async function resampleWavWithFfmpeg(
       // Ignore EPIPE when ffmpeg exits early; close handler reports stderr
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
-      reject(new Error(`ffmpeg 起動エラー: ${err.message}`));
+      fail(new Error(`ffmpeg 起動エラー: ${err.message}`));
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
       if (code !== 0) {
         const stderr = Buffer.concat(errChunks).toString('utf8').trim();
-        reject(new Error(`ffmpeg リサンプリング失敗 (exit ${code}): ${stderr || 'unknown error'}`));
+        fail(new Error(`ffmpeg リサンプリング失敗 (exit ${code}): ${stderr || 'unknown error'}`));
         return;
       }
-      resolve(Buffer.concat(outChunks));
+      succeed(Buffer.concat(outChunks));
     });
 
     child.stdin.end(wavBuffer);

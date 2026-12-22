@@ -64,18 +64,23 @@ export const DATASET_FORMAT_IDS: readonly DatasetFormatId[] = DATASET_FORMAT_CAT
 );
 
 export function isValidDatasetFormatId(value: string): value is DatasetFormatId {
-  return (DATASET_FORMAT_IDS as readonly string[]).includes(value);
+  return DATASET_FORMAT_IDS.some((id) => id === value);
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 export function sanitizeSpeakerSlug(input: string, fallback = 'speaker'): string {
-  const clean = (raw: string) =>
-    raw
+  const clean = (raw: string) => {
+    const normalized = raw
       .normalize('NFKC')
       .replace(/[^A-Za-z0-9_-]+/g, '_')
       .replace(/_+/g, '_')
       .replace(/^[_-]+|[_-]+$/g, '')
       .slice(0, 40)
       .replace(/[_-]+$/g, '');
+    if (!normalized) return '';
+    return WINDOWS_RESERVED_NAME_RE.test(normalized) ? `spk_${normalized}` : normalized;
+  };
 
   const primary = clean(input || '');
   if (primary) return primary;
@@ -137,7 +142,7 @@ for raw in src.read_text(encoding="utf-8").splitlines():
     abs_wav = (base_dir / rel_path).as_posix()
     lines.append(f"{abs_wav}|{speaker}|{lang}|{text}")
 
-dst.write_text("\\n".join(lines) + "\\n", encoding="utf-8", newline="\\n")
+dst.write_text(("\\n".join(lines) + "\\n") if lines else "", encoding="utf-8", newline="\\n")
 print(f"Wrote {len(lines)} lines for speaker '${slug}' -> {dst}")
 `;
 }

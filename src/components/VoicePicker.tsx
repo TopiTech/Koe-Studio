@@ -9,7 +9,7 @@ interface VoicePickerProps {
   customVoices: CustomVoiceInfo[];
   onSelectVoice: (voiceName: string) => void;
   onAuditionVoice: (voiceName: string, label?: string) => void;
-  onDesignVoice: (displayName: string, prompt: string) => Promise<void>;
+  onDesignVoice: (displayName: string, prompt: string) => Promise<boolean>;
   onDeleteCustomVoice: (voiceId: string) => Promise<void>;
   auditioningVoice: string | null;
   designingVoice: boolean;
@@ -48,6 +48,7 @@ export function VoicePicker({
   const [showCreator, setShowCreator] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPrompt, setNewPrompt] = useState('');
+  const [deletingVoiceId, setDeletingVoiceId] = useState<string | null>(null);
 
   const customMatch = customVoices.find((v) => v.id === selectedVoice);
   const prebuiltMatch = PREBUILT_VOICES.find(
@@ -76,19 +77,30 @@ export function VoicePicker({
       return (
         v.name.toLowerCase().includes(q) ||
         v.traitEn.toLowerCase().includes(q) ||
-        v.traitJa.includes(q) ||
-        v.summary.includes(q)
+        v.traitJa.toLowerCase().includes(q) ||
+        v.summary.toLowerCase().includes(q)
       );
     });
   }, [category, query]);
 
   const handleCreateSubmit = async () => {
     if (!newPrompt.trim()) return;
-    await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
+    const ok = await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
+    if (!ok) return;
     setNewName('');
     setNewPrompt('');
     setShowCreator(false);
     setCategory('custom');
+  };
+
+  const handleDeleteClick = async (voiceId: string) => {
+    if (deletingVoiceId !== null) return;
+    setDeletingVoiceId(voiceId);
+    try {
+      await onDeleteCustomVoice(voiceId);
+    } finally {
+      setDeletingVoiceId((prev) => (prev === voiceId ? null : prev));
+    }
   };
 
   return (
@@ -281,13 +293,18 @@ export function VoicePicker({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: '2px 4px' }}
+                          disabled={deletingVoiceId === voice.id}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDeleteCustomVoice(voice.id);
+                            void handleDeleteClick(voice.id);
                           }}
                           title="このカスタムボイスを削除"
                         >
-                          <Trash2 size={12} />
+                          {deletingVoiceId === voice.id ? (
+                            <Loader2 size={12} className="spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
                         </button>
                       </div>
                     </div>
