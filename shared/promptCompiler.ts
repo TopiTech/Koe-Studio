@@ -1,0 +1,287 @@
+import { EMOTION_OPTIONS, ROLE_OPTIONS } from './catalog';
+import type { SpeakerMode, SpeakerSlot, VoiceControls } from './types';
+
+const PACE_MAP: Record<number, string> = {
+  [-2]: 'very slow, deliberate pacing with generous pauses',
+  [-1]: 'unhurried, measured pacing',
+  0: 'natural conversational pacing',
+  1: 'brisk, upbeat pacing',
+  2: 'fast, energetic rapid-fire pacing',
+};
+
+const TONE_MAP: Record<number, string> = {
+  [-2]: 'deep, low-pitched, resonant timbre',
+  [-1]: 'slightly lower, mellow and grounded tone',
+  0: 'balanced natural vocal register',
+  1: 'bright, clear, slightly lifted tone',
+  2: 'very bright, radiant, high-clarity tone',
+};
+
+const ENERGY_MAP: Record<number, string> = {
+  [-2]: 'soft whispered delivery, very gentle volume',
+  [-1]: 'quiet, subdued, relaxed vocal energy',
+  0: 'moderate, steady vocal projection',
+  1: 'confident, projected, lively energy',
+  2: 'high-energy, passionate, strong projection',
+};
+
+const EXPRESSIVENESS_MAP: Record<number, string> = {
+  [-2]: 'flat, deadpan, minimal pitch variation',
+  [-1]: 'restrained, subtle inflection',
+  0: 'natural, well-balanced inflection',
+  1: 'expressive, dynamic intonation',
+  2: 'highly dramatic, theatrical, vivid emotional range',
+};
+
+const INTIMACY_MAP: Record<number, string> = {
+  [-1]: 'close-mic, intimate proximity as if speaking right beside the listener',
+  0: 'clean studio broadcast distance',
+  1: 'open hall announcement projection',
+};
+
+export function clampSlider(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+/**
+ * Compiles intuitive UI controls into a concise, effective natural-language style string
+ * used in Gemini 3.8 speechMetadata.style and Gemini 2.5 Director's Notes.
+ */
+export function compileStyleInstruction(
+  controls: VoiceControls,
+  useManualOverride = false,
+  manualOverride = ''
+): string {
+  if (useManualOverride && manualOverride.trim()) {
+    return manualOverride.trim();
+  }
+
+  const segments: string[] = [];
+
+  const roleOpt = ROLE_OPTIONS.find((r) => r.id === controls.role);
+  if (roleOpt && roleOpt.promptEn) {
+    segments.push(`Role: ${roleOpt.promptEn}`);
+  }
+
+  const emotionPrompts = controls.emotions
+    .map((id) => EMOTION_OPTIONS.find((e) => e.id === id)?.promptEn)
+    .filter((v): v is string => Boolean(v));
+  if (emotionPrompts.length > 0) {
+    segments.push(`Mood: ${emotionPrompts.join('; ')}`);
+  }
+
+  segments.push(`Pace: ${PACE_MAP[clampSlider(controls.pace, -2, 2)]}`);
+  segments.push(`Tone: ${TONE_MAP[clampSlider(controls.pitchTone, -2, 2)]}`);
+  segments.push(`Energy: ${ENERGY_MAP[clampSlider(controls.energy, -2, 2)]}`);
+  segments.push(`Inflection: ${EXPRESSIVENESS_MAP[clampSlider(controls.expressiveness, -2, 2)]}`);
+
+  const intimacy = clampSlider(controls.intimacy, -1, 1);
+  if (intimacy !== 0) {
+    segments.push(`Presence: ${INTIMACY_MAP[intimacy]}`);
+  }
+
+  if (controls.accent.trim()) {
+    segments.push(`Accent/Diction: ${controls.accent.trim()}`);
+  }
+
+  if (controls.customStyle.trim()) {
+    segments.push(`Direction: ${controls.customStyle.trim()}`);
+  }
+
+  return segments.join('. ');
+}
+
+export interface ParsedDialogueLine {
+  speaker: string;
+  text: string;
+}
+
+/**
+ * Parses multi-speaker script lines formatted as "Speaker: dialogue text" (supports both : and ：).
+ * Continuation lines without a speaker prefix attach to the previous speaker (or first speaker).
+ */
+export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): ParsedDialogueLine[] {
+  const validLabels = speakers.map((s) => s.label.trim()).filter(Boolean);
+  const fallbackSpeaker = validLabels[0] || 'Speaker1';
+  const lines = script
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const result: ParsedDialogueLine[] = [];
+
+  for (const line of lines) {
+    const match = line.match(/^([^:：]{1,32})[:：]\s*(.+)$/);
+    if (match) {
+      const rawSpeaker = match[1].trim();
+      const text = match[2].trim();
+      const matchedLabel =
+        validLabels.find((l) => l.toLowerCase() === rawSpeaker.toLowerCase()) || rawSpeaker;
+      result.push({ speaker: matchedLabel, text });
+    } else if (result.length > 0) {
+      result[result.length - 1].text += `\n${line}`;
+    } else {
+      result.push({ speaker: fallbackSpeaker, text: line });
+    }
+  }
+
+  return result;
+}
+
+export function isGemini38Family(model: string): boolean {
+  return model.includes('gemini-3.8') || model.includes('gemini-3.1');
+}
+
+export function isCustomVoiceId(voiceName: string): boolean {
+  return voiceName.trim().startsWith('voice_');
+}
+
+function buildVoiceConfig(voiceName: string): Record<string, unknown> {
+  if (isCustomVoiceId(voiceName)) {
+    return { voice: voiceName.trim() };
+  }
+  return {
+    prebuiltVoiceConfig: {
+      voiceName,
+    },
+  };
+}
+
+export interface CompiledGeminiPayload {
+  contents: Array<{
+    parts: Array<{
+      text: string;
+      speechMetadata?: {
+        style?: string;
+        speaker?: string;
+      };
+    }>;
+  }>;
+  generationConfig: {
+    responseModalities: ['AUDIO'];
+    temperature?: number;
+    speechConfig: Record<string, unknown>;
+  };
+  compiledStyle: string;
+}
+
+/**
+ * Builds the exact Gemini REST generateContent payload adapted to both:
+ * - Gemini 3.8 / 3.1 TTS models (supports speechMetadata.style and speechMetadata.speaker)
+ * - Gemini 2.5 Preview TTS models (uses Director's Notes framing in text prompt)
+ */
+export function buildGeminiTtsPayload(params: {
+  model: string;
+  mode: SpeakerMode;
+  voiceName: string;
+  speakers: SpeakerSlot[];
+  temperature: number;
+  useTemperature: boolean;
+  controls: VoiceControls;
+  useManualStyleOverride: boolean;
+  manualStyleOverride: string;
+  script: string;
+}): CompiledGeminiPayload {
+  const compiledStyle = compileStyleInstruction(
+    params.controls,
+    params.useManualStyleOverride,
+    params.manualStyleOverride
+  );
+  const use38 = isGemini38Family(params.model);
+  const trimmedScript = params.script.trim();
+
+  let contents: CompiledGeminiPayload['contents'];
+  let speechConfig: Record<string, unknown>;
+
+  if (params.mode === 'multi' && params.speakers.length >= 2) {
+    const activeSpeakers = params.speakers.slice(0, 2);
+    speechConfig = {
+      multiSpeakerVoiceConfig: {
+        speakerVoiceConfigs: activeSpeakers.map((s) => ({
+          speaker: s.label.trim() || s.id,
+          voiceConfig: buildVoiceConfig(s.voiceName),
+        })),
+      },
+    };
+
+    const parsedLines = parseDialogueScript(trimmedScript, activeSpeakers);
+
+    if (use38) {
+      const styleBySpeaker = new Map(
+        activeSpeakers.map((s) => [s.label.trim().toLowerCase(), s.styleNote.trim()])
+      );
+      contents = [
+        {
+          parts: parsedLines.map((line) => {
+            const perSpeakerNote = styleBySpeaker.get(line.speaker.toLowerCase());
+            const combinedStyle = [compiledStyle, perSpeakerNote].filter(Boolean).join('. ');
+            return {
+              text: line.text,
+              speechMetadata: {
+                speaker: line.speaker,
+                ...(combinedStyle ? { style: combinedStyle } : {}),
+              },
+            };
+          }),
+        },
+      ];
+    } else {
+      const speakerNotes = activeSpeakers
+        .map((s) => `- ${s.label}: ${s.styleNote || 'natural delivery'}`)
+        .join('\n');
+      const dialogueBody = parsedLines.map((l) => `${l.speaker}: ${l.text}`).join('\n');
+      const prompt = [
+        '### DIRECTOR NOTES',
+        compiledStyle,
+        speakerNotes,
+        '',
+        '### TRANSCRIPT',
+        `TTS the following conversation between ${activeSpeakers.map((s) => s.label).join(' and ')}:`,
+        dialogueBody,
+      ].join('\n');
+      contents = [{ parts: [{ text: prompt }] }];
+    }
+  } else {
+    speechConfig = {
+      voiceConfig: buildVoiceConfig(params.voiceName),
+    };
+
+    if (use38) {
+      contents = [
+        {
+          parts: [
+            {
+              text: trimmedScript,
+              ...(compiledStyle ? { speechMetadata: { style: compiledStyle } } : {}),
+            },
+          ],
+        },
+      ];
+    } else {
+      const prompt = [
+        '### DIRECTOR NOTES',
+        compiledStyle || 'Natural, clear speech.',
+        '',
+        '### TRANSCRIPT',
+        'Read aloud the following transcript exactly as written:',
+        trimmedScript,
+      ].join('\n');
+      contents = [{ parts: [{ text: prompt }] }];
+    }
+  }
+
+  const generationConfig: CompiledGeminiPayload['generationConfig'] = {
+    responseModalities: ['AUDIO'],
+    speechConfig,
+  };
+
+  if (params.useTemperature) {
+    generationConfig.temperature = Math.max(0, Math.min(2, Number(params.temperature.toFixed(2))));
+  }
+
+  return {
+    contents,
+    generationConfig,
+    compiledStyle,
+  };
+}

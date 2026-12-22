@@ -1,0 +1,216 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { normalizeGeminiAudioToWav, wrapPcmAsWav } from '../server/audio';
+import { LocalStore } from '../server/store';
+import { DEFAULT_CONTROLS } from '../shared/catalog';
+import {
+  buildGeminiTtsPayload,
+  compileStyleInstruction,
+  parseDialogueScript,
+} from '../shared/promptCompiler';
+
+describe('promptCompiler', () => {
+  it('compiles intuitive controls into a structured style instruction', () => {
+    const style = compileStyleInstruction({
+      ...DEFAULT_CONTROLS,
+      pace: 1,
+      pitchTone: -1,
+      energy: -2,
+      expressiveness: 2,
+      intimacy: -1,
+      emotions: ['whisper', 'calm'],
+      role: 'radio',
+      accent: '関西風',
+      customStyle: '語尾を柔らかく',
+    });
+
+    expect(style).toContain('late-night radio host');
+    expect(style).toContain('whispered');
+    expect(style).toContain('close-mic');
+    expect(style).toContain('関西風');
+    expect(style).toContain('語尾を柔らかく');
+  });
+
+  it('uses manual style override when enabled', () => {
+    const style = compileStyleInstruction(DEFAULT_CONTROLS, true, 'Custom direct prompt');
+    expect(style).toBe('Custom direct prompt');
+  });
+
+  it('builds Gemini 3.8 multi-speaker payload with speechMetadata.speaker per turn', () => {
+    const payload = buildGeminiTtsPayload({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: 'ミナ', voiceName: 'Aoede', styleNote: '明るく' },
+        { id: 's2', label: 'ケンジ', voiceName: 'Puck', styleNote: '軽快に' },
+      ],
+      temperature: 0.8,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'ミナ：こんにちは！\nケンジ: やあ、元気？',
+    });
+
+    const parts = payload.contents[0].parts;
+    expect(parts).toHaveLength(2);
+    expect(parts[0].speechMetadata?.speaker).toBe('ミナ');
+    expect(parts[0].speechMetadata?.style).toContain('明るく');
+    expect(parts[1].speechMetadata?.speaker).toBe('ケンジ');
+    expect(parts[1].text).toBe('やあ、元気？');
+    expect(payload.generationConfig.temperature).toBe(0.8);
+  });
+
+  it('builds Gemini 2.5 single-speaker payload with Director Notes framing', () => {
+    const payload = buildGeminiTtsPayload({
+      model: 'gemini-2.5-flash-preview-tts',
+      mode: 'single',
+      voiceName: 'Kore',
+      speakers: [],
+      temperature: 0.6,
+      useTemperature: false,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'テストです。',
+    });
+
+    const part = payload.contents[0].parts[0];
+    expect(part.speechMetadata).toBeUndefined();
+    expect(part.text).toContain('### DIRECTOR NOTES');
+    expect(part.text).toContain('### TRANSCRIPT');
+    expect(part.text).toContain('テストです。');
+    expect(payload.generationConfig.temperature).toBeUndefined();
+  });
+
+  it('parses continuation lines into previous speaker turn', () => {
+    const lines = parseDialogueScript('A: 一行目\n二行目もA\nB: 次はB', [
+      { id: '1', label: 'A', voiceName: 'Kore', styleNote: '' },
+      { id: '2', label: 'B', voiceName: 'Puck', styleNote: '' },
+    ]);
+    expect(lines).toEqual([
+      { speaker: 'A', text: '一行目\n二行目もA' },
+      { speaker: 'B', text: '次はB' },
+    ]);
+  });
+
+  it('uses flat voice field for custom Voice Design IDs (voice_...)', () => {
+    const single = buildGeminiTtsPayload({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'single',
+      voiceName: 'voice_custom_a',
+      speakers: [],
+      temperature: 0.5,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'テスト',
+    });
+    expect(single.generationConfig.speechConfig).toEqual({
+      voiceConfig: { voice: 'voice_custom_a' },
+    });
+
+    const multi = buildGeminiTtsPayload({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'multi',
+      voiceName: 'voice_custom_a',
+      speakers: [
+        { id: 's1', label: '話者A', voiceName: 'voice_custom_a', styleNote: '' },
+        { id: 's2', label: '話者B', voiceName: 'voice_custom_b', styleNote: '' },
+      ],
+      temperature: 0.75,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: '話者A: こんにちは\n話者B: やあ',
+    });
+    expect(multi.generationConfig.speechConfig).toEqual({
+      multiSpeakerVoiceConfig: {
+        speakerVoiceConfigs: [
+          { speaker: '話者A', voiceConfig: { voice: 'voice_custom_a' } },
+          { speaker: '話者B', voiceConfig: { voice: 'voice_custom_b' } },
+        ],
+      },
+    });
+  });
+});
+
+describe('audio normalization', () => {
+  it('wraps raw 24kHz PCM into a valid RIFF/WAVE header with accurate duration', () => {
+    // 1 second of 24kHz 16-bit mono PCM = 48,000 bytes
+    const pcm = Buffer.alloc(48000, 0);
+    const wav = normalizeGeminiAudioToWav(pcm, 'audio/L16;codec=pcm;rate=24000');
+
+    expect(wav.buffer.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(wav.buffer.subarray(8, 12).toString('ascii')).toBe('WAVE');
+    expect(wav.buffer.length).toBe(48044);
+    expect(wav.sampleRate).toBe(24000);
+    expect(wav.durationSec).toBe(1);
+  });
+
+  it('preserves already-wrapped WAV buffers without double headers', () => {
+    const original = wrapPcmAsWav(Buffer.alloc(24000, 1), 24000, 1, 16).buffer;
+    const normalized = normalizeGeminiAudioToWav(original, 'audio/wav');
+
+    expect(normalized.buffer.length).toBe(original.length);
+    expect(normalized.durationSec).toBe(0.5);
+  });
+});
+
+describe('LocalStore', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('seeds starter presets and supports full CRUD + take audio persistence', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-studio-test-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+
+    const starters = await store.listPresets();
+    expect(starters.length).toBeGreaterThanOrEqual(5);
+
+    const created = await store.createPreset({ name: '独自プリセット', voiceName: 'Zephyr' });
+    expect(created.name).toBe('独自プリセット');
+
+    const updated = await store.updatePreset(created.id, { favorite: true, temperature: 0.9 });
+    expect(updated?.favorite).toBe(true);
+    expect(updated?.temperature).toBe(0.9);
+
+    const wav = wrapPcmAsWav(Buffer.alloc(4800), 24000, 1, 16).buffer;
+    const take = await store.saveTake(
+      {
+        presetId: created.id,
+        presetName: created.name,
+        model: 'gemini-3.8-flash-tts',
+        mode: 'single',
+        voiceSummary: 'Zephyr',
+        temperature: 0.9,
+        script: 'テスト',
+        compiledStyle: 'Calm',
+        durationSec: 0.1,
+        latencyMs: 500,
+      },
+      wav
+    );
+
+    const resolved = store.resolveAudioPath(path.basename(take.audioUrl));
+    expect(resolved).not.toBeNull();
+    expect(store.resolveAudioPath('../presets.json')).toBeNull();
+
+    const deletedTake = await store.deleteTake(take.id);
+    expect(deletedTake).toBe(true);
+
+    const deletedPreset = await store.deletePreset(created.id);
+    expect(deletedPreset).toBe(true);
+  });
+});
