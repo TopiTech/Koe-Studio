@@ -54,3 +54,42 @@ export async function writeFileAtomic(filePath: string, data: Buffer | string): 
 export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   await writeFileAtomic(filePath, JSON.stringify(data, null, 2));
 }
+
+const ATOMIC_TMP_RE = /\.[0-9a-f]{8}\.tmp$/i;
+
+/**
+ * Removes orphaned temporary files left behind by interrupted atomic writes.
+ */
+export async function cleanupOrphanedTempFiles(dir: string): Promise<number> {
+  let entries: string[];
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of entries) {
+    if (!ATOMIC_TMP_RE.test(name)) continue;
+    try {
+      await fs.unlink(path.join(dir, name));
+      removed += 1;
+    } catch {
+      // Ignore concurrent deletion or locked files
+    }
+  }
+  return removed;
+}
+
+/**
+ * Moves a corrupted file aside so the application can recover cleanly without
+ * silently destroying the user's raw bytes.
+ */
+export async function quarantineCorruptFile(filePath: string): Promise<string | null> {
+  const backupPath = `${filePath}.corrupt.${Date.now()}`;
+  try {
+    await fs.rename(filePath, backupPath);
+    return backupPath;
+  } catch {
+    return null;
+  }
+}

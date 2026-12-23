@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Loader2, Play, Search, Sparkles, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { PREBUILT_VOICES, VOICE_CATEGORY_LABELS } from '../../shared/catalog';
 import { isCustomVoiceId } from '../../shared/promptCompiler';
 import type { CustomVoiceInfo, PrebuiltVoiceInfo } from '../../shared/types';
@@ -56,6 +56,14 @@ export function VoicePicker({
     (v) => v.name.toLowerCase() === selectedVoice.toLowerCase()
   );
   const isCustomSelected = isCustomVoiceId(selectedVoice);
+
+  useEffect(() => {
+    setCategory((prev) => {
+      if (isCustomSelected && prev !== 'custom' && prev !== 'all') return 'custom';
+      if (!isCustomSelected && prev === 'custom') return 'all';
+      return prev;
+    });
+  }, [isCustomSelected]);
 
   const filteredCustomVoices = useMemo(() => {
     const q = query.trim().toLowerCase();

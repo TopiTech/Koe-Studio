@@ -279,6 +279,27 @@ export function WaveformPlayer({
     setCurrentTime(el.currentTime);
   };
 
+  const handleSeekKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const el = audioRef.current;
+    if (!el || !audioUrl || !duration) return;
+    const step = e.shiftKey ? 5 : 2;
+    let nextTime: number | null = null;
+    if (e.key === 'ArrowLeft') {
+      nextTime = Math.max(0, el.currentTime - step);
+    } else if (e.key === 'ArrowRight') {
+      nextTime = Math.min(duration, el.currentTime + step);
+    } else if (e.key === 'Home') {
+      nextTime = 0;
+    } else if (e.key === 'End') {
+      nextTime = duration;
+    }
+    if (nextTime !== null) {
+      e.preventDefault();
+      el.currentTime = nextTime;
+      setCurrentTime(nextTime);
+    }
+  };
+
   const hasCompare = Boolean(comparePair && (comparePair.a || comparePair.b));
   const durationDiff =
     comparePair?.a && comparePair?.b
@@ -352,8 +373,20 @@ export function WaveformPlayer({
       <canvas
         ref={canvasRef}
         className="waveform-canvas"
+        role="slider"
+        tabIndex={audioUrl ? 0 : -1}
+        aria-label="音声の再生位置"
+        aria-valuemin={0}
+        aria-valuemax={Number(duration.toFixed(1))}
+        aria-valuenow={Number(currentTime.toFixed(1))}
+        aria-valuetext={`${formatTime(currentTime)} / ${formatTime(duration)}`}
         onClick={handleSeek}
-        title={audioUrl ? 'クリックして再生位置を移動' : '音声を生成すると波形が表示されます'}
+        onKeyDown={handleSeekKeyDown}
+        title={
+          audioUrl
+            ? 'クリックまたは左右矢印キーで再生位置を移動'
+            : '音声を生成すると波形が表示されます'
+        }
       />
 
       {audioError && (

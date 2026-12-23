@@ -342,8 +342,8 @@ export function concatWavsWithSilence(
   sampleRate = 24000
 ): NormalizedWav {
   const silenceBytes = Math.round(sampleRate * Math.max(0, silenceSec)) * 2;
-  const silenceBuf = Buffer.alloc(silenceBytes, 0);
-  const parts: Buffer[] = [];
+  const pcmChunks: Buffer[] = [];
+  let totalPcmBytes = 0;
 
   for (let i = 0; i < wavBuffers.length; i++) {
     const extracted = extractPcmFromWav(wavBuffers[i]);
@@ -358,12 +358,49 @@ export function concatWavsWithSilence(
       );
     }
     if (i > 0 && silenceBytes > 0) {
-      parts.push(silenceBuf);
+      totalPcmBytes += silenceBytes;
     }
-    parts.push(extracted.pcm);
+    pcmChunks.push(extracted.pcm);
+    totalPcmBytes += extracted.pcm.length;
   }
 
-  return wrapPcmAsWav(Buffer.concat(parts), sampleRate, 1, 16);
+  if (totalPcmBytes > 0xffffffff - 36) {
+    throw new Error('WAV データサイズが 4GB 上限を超えています。');
+  }
+
+  const channels = 1;
+  const bitDepth = 16;
+  const byteRate = sampleRate * channels * (bitDepth / 8);
+  const blockAlign = channels * (bitDepth / 8);
+
+  const out = Buffer.allocUnsafe(44 + totalPcmBytes);
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + totalPcmBytes, 4);
+  out.write('WAVE', 8, 'ascii');
+  out.write('fmt ', 12, 'ascii');
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(byteRate, 28);
+  out.writeUInt16LE(blockAlign, 32);
+  out.writeUInt16LE(bitDepth, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(totalPcmBytes, 40);
+
+  let writeOffset = 44;
+  for (let i = 0; i < pcmChunks.length; i++) {
+    if (i > 0 && silenceBytes > 0) {
+      out.fill(0, writeOffset, writeOffset + silenceBytes);
+      writeOffset += silenceBytes;
+    }
+    const chunk = pcmChunks[i];
+    chunk.copy(out, writeOffset);
+    writeOffset += chunk.length;
+  }
+
+  const durationSec = byteRate > 0 ? Number((totalPcmBytes / byteRate).toFixed(2)) : 0;
+  return { buffer: out, durationSec, sampleRate, channels, bitDepth };
 }
 
 let cachedHasFfmpeg: boolean | null = null;

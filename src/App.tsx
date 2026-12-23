@@ -276,40 +276,84 @@ export function App() {
     };
   }, [headerMenuOpen, editorMenuOpen, sampleMenuOpen]);
 
-  // Initial load
+  // Initial load (degrades gracefully if a secondary endpoint fails)
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
     (async () => {
-      try {
-        const [health, loadedPresets, loadedTakes, loadedVoices, loadedJobs] = await Promise.all([
-          api.getHealth(controller.signal),
-          api.listPresets(controller.signal),
-          api.listTakes(controller.signal),
-          api.listCustomVoices(controller.signal),
-          api.listDatasetJobs(controller.signal).catch(() => []),
-        ]);
-        if (cancelled) return;
+      const results = await Promise.allSettled([
+        api.getHealth(controller.signal),
+        api.listPresets(controller.signal),
+        api.listTakes(controller.signal),
+        api.listCustomVoices(controller.signal),
+        api.listDatasetJobs(controller.signal),
+      ]);
+      if (cancelled || controller.signal.aborted) return;
+
+      const [healthRes, presetsRes, takesRes, voicesRes, jobsRes] = results;
+      const errors: string[] = [];
+
+      if (healthRes.status === 'fulfilled') {
+        const health = healthRes.value;
         setHasApiKey(health.hasApiKey);
         setHasFfmpeg(Boolean(health.hasFfmpeg));
         if (health.models.length > 0) {
           setModels(health.models);
         }
-        setCustomVoices(loadedVoices);
+      } else {
+        errors.push(
+          healthRes.reason instanceof Error
+            ? `接続確認: ${healthRes.reason.message}`
+            : '接続確認に失敗しました'
+        );
+      }
+
+      if (presetsRes.status === 'fulfilled') {
+        const loadedPresets = presetsRes.value;
         setPresets(loadedPresets);
-        setTakes(loadedTakes);
-        setDatasetJobs(loadedJobs);
         if (loadedPresets.length > 0) {
           setActivePresetId(loadedPresets[0].id);
           setDraft(toDraft(loadedPresets[0]));
           setTagsInput(loadedPresets[0].tags.join(', '));
         }
+      } else {
+        errors.push(
+          presetsRes.reason instanceof Error
+            ? `プリセット読込: ${presetsRes.reason.message}`
+            : 'プリセットの読み込みに失敗しました'
+        );
+      }
+
+      if (takesRes.status === 'fulfilled') {
+        const loadedTakes = takesRes.value;
+        setTakes(loadedTakes);
         if (loadedTakes.length > 0) {
           setActiveTake(loadedTakes[0]);
         }
-      } catch (err) {
-        if (cancelled || controller.signal.aborted) return;
-        setErrorMsg(err instanceof Error ? err.message : '初期化に失敗しました');
+      } else {
+        errors.push(
+          takesRes.reason instanceof Error
+            ? `履歴読込: ${takesRes.reason.message}`
+            : '生成履歴の読み込みに失敗しました'
+        );
+      }
+
+      if (voicesRes.status === 'fulfilled') {
+        setCustomVoices(voicesRes.value);
+      } else {
+        errors.push(
+          voicesRes.reason instanceof Error
+            ? `カスタムボイス取得: ${voicesRes.reason.message}`
+            : 'カスタムボイスの取得に失敗しました'
+        );
+      }
+
+      if (jobsRes.status === 'fulfilled') {
+        setDatasetJobs(jobsRes.value);
+      }
+
+      if (errors.length > 0) {
+        setErrorMsg(errors[0]);
       }
     })();
     return () => {
@@ -376,12 +420,14 @@ export function App() {
     jobId: string,
     jobName: string,
     utteranceId: string,
-    text: string
+    text: string,
+    updatedAt?: string
   ) => {
-    playbackIntentRef.current += 1;
+    const intent = ++playbackIntentRef.current;
     auditionAbortRef.current?.abort();
+    const cacheBust = encodeURIComponent(updatedAt || String(intent));
     setPreviewAudio({
-      audioUrl: `/api/datasets/${encodeURIComponent(jobId)}/wav/${encodeURIComponent(utteranceId)}`,
+      audioUrl: `/api/datasets/${encodeURIComponent(jobId)}/wav/${encodeURIComponent(utteranceId)}?v=${cacheBust}`,
       title: `${jobName} — ${utteranceId}`,
       subtitle: text,
       fingerprint: null,
@@ -403,6 +449,16 @@ export function App() {
     if (!activePreset) return true;
     return JSON.stringify(toDraft(activePreset)) !== JSON.stringify(draft);
   }, [activePreset, draft]);
+
+  // Warn before unloading the page when a saved preset has unsaved edits
+  useEffect(() => {
+    if (!activePreset || !isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [activePreset, isDirty]);
 
   const activeProLabels = useMemo(
     () =>
@@ -651,6 +707,9 @@ export function App() {
     setEditorMenuOpen(false);
     setSaving(true);
     setErrorMsg(null);
+    const targetPresetId = activePresetId;
+    const preSaveDraftJson = JSON.stringify(draft);
+    const preSaveTagsInput = tagsInput;
     try {
       const payload = {
         ...draft,
@@ -659,9 +718,15 @@ export function App() {
       };
       const created = await api.createPreset(payload);
       setPresets((prev) => [created, ...prev]);
-      setActivePresetId(created.id);
-      setDraft(toDraft(created));
-      setTagsInput(created.tags.join(', '));
+      if (
+        activePresetIdRef.current === targetPresetId &&
+        JSON.stringify(draftRef.current) === preSaveDraftJson &&
+        tagsInputRef.current === preSaveTagsInput
+      ) {
+        setActivePresetId(created.id);
+        setDraft(toDraft(created));
+        setTagsInput(created.tags.join(', '));
+      }
       showToast(`「${created.name}」として別名保存しました`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '別名保存に失敗しました');
@@ -1583,6 +1648,7 @@ export function App() {
 
               {draft.mode === 'single' ? (
                 <VoicePicker
+                  key={activePresetId ?? 'new'}
                   selectedVoice={draft.voiceName}
                   customVoices={customVoices}
                   onSelectVoice={(voiceName) => setDraft((prev) => ({ ...prev, voiceName }))}
@@ -1637,6 +1703,7 @@ export function App() {
                         )}
                       </div>
                       <VoicePicker
+                        key={`${activePresetId ?? 'new'}-${speaker.id}`}
                         compactLabel={`話者${idx + 1}`}
                         selectedVoice={speaker.voiceName}
                         customVoices={customVoices}

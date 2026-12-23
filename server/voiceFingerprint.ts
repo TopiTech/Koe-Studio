@@ -79,7 +79,13 @@ function toDb(value: number): number {
  */
 export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
   const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
-  if (audioFormat !== 1 || bitDepth !== 16 || channels < 1) {
+  if (
+    audioFormat !== 1 ||
+    bitDepth !== 16 ||
+    channels < 1 ||
+    sampleRate < 8000 ||
+    sampleRate > 192000
+  ) {
     return emptyFingerprint();
   }
   const frameCount = Math.floor(pcm.length / 2 / channels);

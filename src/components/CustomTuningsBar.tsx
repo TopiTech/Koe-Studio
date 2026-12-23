@@ -37,7 +37,10 @@ export function CustomTuningsBar({
   const [renameText, setRenameText] = useState('');
 
   const selectedTuning = tunings.find((t) => t.id === selectedId) ?? null;
-  const selectedMatches = selectedTuning ? tuningMatchesDraft(selectedTuning, draftSnapshot) : false;
+  const matchedTuning = tunings.find((t) => tuningMatchesDraft(t, draftSnapshot)) ?? null;
+  const activeTuning = selectedTuning ?? matchedTuning;
+  const activeMatches = activeTuning ? tuningMatchesDraft(activeTuning, draftSnapshot) : false;
+  const effectiveIncludeAdvanced = proMode && includeAdvanced;
 
   const openCreator = () => {
     setRenamingId(null);
@@ -48,7 +51,9 @@ export function CustomTuningsBar({
   const handleCreate = () => {
     const trimmed = newName.trim();
     if (!trimmed) return;
-    const created = createCustomTuningFromDraft(trimmed, draftSnapshot, { includeAdvanced });
+    const created = createCustomTuningFromDraft(trimmed, draftSnapshot, {
+      includeAdvanced: effectiveIncludeAdvanced,
+    });
     onAddTuning(created);
     setSelectedId(created.id);
     setNewName('');
@@ -62,24 +67,24 @@ export function CustomTuningsBar({
   };
 
   const handleOverwrite = () => {
-    if (!selectedTuning) return;
+    if (!activeTuning) return;
     const hasAdvanced =
-      selectedTuning.temperature !== undefined ||
-      selectedTuning.useTemperature !== undefined ||
-      selectedTuning.useManualStyleOverride !== undefined ||
-      selectedTuning.manualStyleOverride !== undefined;
-    const updated = createCustomTuningFromDraft(selectedTuning.name, draftSnapshot, {
-      existingId: selectedTuning.id,
+      activeTuning.temperature !== undefined ||
+      activeTuning.useTemperature !== undefined ||
+      activeTuning.useManualStyleOverride !== undefined ||
+      activeTuning.manualStyleOverride !== undefined;
+    const updated = createCustomTuningFromDraft(activeTuning.name, draftSnapshot, {
+      existingId: activeTuning.id,
       includeAdvanced: hasAdvanced,
     });
     onUpdateTuning(updated);
   };
 
   const startRename = () => {
-    if (!selectedTuning) return;
+    if (!activeTuning) return;
     setCreating(false);
-    setRenamingId(selectedTuning.id);
-    setRenameText(selectedTuning.name);
+    setRenamingId(activeTuning.id);
+    setRenameText(activeTuning.name);
   };
 
   const commitRename = () => {
@@ -92,8 +97,8 @@ export function CustomTuningsBar({
   };
 
   const handleDelete = () => {
-    if (!selectedTuning) return;
-    onDeleteTuning(selectedTuning.id);
+    if (!activeTuning) return;
+    onDeleteTuning(activeTuning.id);
     setSelectedId(null);
     setRenamingId(null);
   };
@@ -135,21 +140,26 @@ export function CustomTuningsBar({
           />
           <div className="custom-tuning-preview">
             {summarizeTuningProfile(draftSnapshot.controls, {
-              temperature: includeAdvanced && proMode ? draftSnapshot.temperature : undefined,
-              useTemperature: includeAdvanced && proMode ? draftSnapshot.useTemperature : undefined,
-              useManualStyleOverride:
-                includeAdvanced ? draftSnapshot.useManualStyleOverride : undefined,
+              temperature: effectiveIncludeAdvanced ? draftSnapshot.temperature : undefined,
+              useTemperature: effectiveIncludeAdvanced ? draftSnapshot.useTemperature : undefined,
+              useManualStyleOverride: effectiveIncludeAdvanced
+                ? draftSnapshot.useManualStyleOverride
+                : undefined,
             })}
           </div>
           <div className="custom-tuning-form-footer">
-            <label className="manual-style-toggle" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={includeAdvanced}
-                onChange={(e) => setIncludeAdvanced(e.target.checked)}
-              />
-              Temperature・手動プロンプトも含める
-            </label>
+            {proMode ? (
+              <label className="manual-style-toggle" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={includeAdvanced}
+                  onChange={(e) => setIncludeAdvanced(e.target.checked)}
+                />
+                Temperature・手動プロンプトも含める
+              </label>
+            ) : (
+              <span />
+            )}
             <div className="custom-tuning-form-actions">
               <button
                 type="button"
@@ -183,7 +193,7 @@ export function CustomTuningsBar({
           <div className="custom-tuning-chips">
             {tunings.map((tuning) => {
               const isMatched = tuningMatchesDraft(tuning, draftSnapshot);
-              const isSelected = tuning.id === selectedId || (!selectedId && isMatched);
+              const isSelected = activeTuning?.id === tuning.id;
               const summary = summarizeTuningProfile(tuning.controls, {
                 temperature: tuning.temperature,
                 useTemperature: tuning.useTemperature,
@@ -205,9 +215,9 @@ export function CustomTuningsBar({
             })}
           </div>
 
-          {selectedTuning && (
+          {activeTuning && (
             <div className="custom-tuning-actions">
-              {renamingId === selectedTuning.id ? (
+              {renamingId === activeTuning.id ? (
                 <div className="custom-tuning-rename-row">
                   <input
                     type="text"
@@ -245,11 +255,11 @@ export function CustomTuningsBar({
               ) : (
                 <>
                   <span className="custom-tuning-status">
-                    選択中: <strong>{selectedTuning.name}</strong>
-                    {!selectedMatches && <span className="badge badge-warn">変更あり</span>}
+                    選択中: <strong>{activeTuning.name}</strong>
+                    {!activeMatches && <span className="badge badge-warn">変更あり</span>}
                   </span>
                   <div className="custom-tuning-action-btns">
-                    {!selectedMatches && (
+                    {!activeMatches && (
                       <button
                         type="button"
                         className="btn btn-sm"

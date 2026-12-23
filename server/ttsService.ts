@@ -19,6 +19,12 @@ import { masterVoiceConsistency, type VoiceConsistencyResult } from './audio';
 import { GeminiApiError, generateGeminiTts, type TtsGenerationResult } from './gemini';
 import { computeVoiceFingerprint, emptyFingerprint } from './voiceFingerprint';
 
+export interface StabilizedGenerateOptions {
+  signal?: AbortSignal;
+  /** Optional rate-limiter slot acquirer called before candidates 2..N */
+  acquireSlot?: (signal?: AbortSignal) => Promise<void>;
+}
+
 export type RawTtsGenerator = (
   req: GenerateTtsRequest,
   options?: { signal?: AbortSignal }
@@ -199,7 +205,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
 
   async function generateStabilized(
     req: GenerateTtsRequest,
-    genOptions?: { signal?: AbortSignal }
+    genOptions?: StabilizedGenerateOptions
   ): Promise<StabilizedTtsResult> {
     const startedAt = now();
     const runtime = resolveStabilityRuntime({
@@ -258,7 +264,15 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     );
 
     const settled = await Promise.allSettled(
-      requests.map((candidateReq) => generate(candidateReq, genOptions))
+      requests.map(async (candidateReq, index) => {
+        if (index > 0 && genOptions?.acquireSlot) {
+          await genOptions.acquireSlot(genOptions.signal);
+        }
+        if (genOptions?.signal?.aborted) {
+          throw abortError();
+        }
+        return generate(candidateReq, { signal: genOptions?.signal });
+      })
     );
 
     if (genOptions?.signal?.aborted) {
@@ -333,7 +347,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
 
     const stability: TakeStabilitySummary = {
       applied: true,
-      seed: chosen.seed,
+      seed: chosen.result.seedApplied === false ? null : chosen.seed,
       temperature: Number(clampNumber(runtime.temperature, 0, 2, 0).toFixed(2)),
       candidatesRequested: candidateCount,
       candidatesSucceeded: succeeded.length,
@@ -378,7 +392,7 @@ export const defaultVoiceStabilizer = createVoiceStabilizer();
 /** Production entry point used by HTTP routes and dataset jobs. */
 export function generateStabilizedTts(
   req: GenerateTtsRequest,
-  options?: { signal?: AbortSignal }
+  options?: StabilizedGenerateOptions
 ): Promise<StabilizedTtsResult> {
   return defaultVoiceStabilizer.generateStabilized(req, options);
 }

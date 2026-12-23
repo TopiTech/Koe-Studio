@@ -469,6 +469,30 @@ describe('voice fingerprint', () => {
     expect(fp48.pitchMedianHz).toBeGreaterThan(90);
     expect(fp48.pitchMedianHz).toBeLessThan(110);
   });
+
+  it('flags silent takes with max distance against speech and guards abnormal sample rates', () => {
+    const speechFp = computeVoiceFingerprint(
+      masterVoiceConsistency(makeToneWav({ freq: 200, amp: 0.3, seconds: 0.5 })).wav.buffer
+    );
+    const silentFp = computeVoiceFingerprint(wrapPcmAsWav(Buffer.alloc(24000 * 2, 0), 24000, 1, 16).buffer);
+
+    expect(fingerprintDistance(silentFp, silentFp)).toBe(0);
+    expect(fingerprintDistance(silentFp, speechFp)).toBe(1);
+
+    const selected = selectStableCandidate([silentFp, speechFp], speechFp, DEFAULT_STABILITY.maxDrift);
+    expect(selected.index).toBe(1);
+    expect(selected.driftWarning).toBe(false);
+
+    const silentOnly = selectStableCandidate([silentFp], speechFp, DEFAULT_STABILITY.maxDrift);
+    expect(silentOnly.driftWarning).toBe(true);
+    expect(silentOnly.driftDistance).toBe(1);
+
+    // Abnormal high sample rate returns empty fingerprint immediately without hanging
+    const abnormalWav = wrapPcmAsWav(Buffer.alloc(2000, 1), 1_000_000, 1, 16).buffer;
+    const abnormalFp = computeVoiceFingerprint(abnormalWav);
+    expect(abnormalFp.spectralCentroidHz).toBe(0);
+    expect(abnormalFp.pitchMedianHz).toBe(0);
+  });
 });
 
 describe('candidate selection', () => {
@@ -704,6 +728,35 @@ describe('voice stabilizer service', () => {
         makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 2, temperatureCap: 0.3 } })
       )
     ).rejects.toMatchObject({ quotaKind: 'rpd' });
+  });
+
+  it('records null seed when generator reports seedApplied=false and invokes acquireSlot for candidates 2..N', async () => {
+    let slotCalls = 0;
+    const stabilizer = createVoiceStabilizer({
+      generate: async () => ({
+        wav: wrapPcmAsWav(
+          makeToneWav({ freq: 200, amp: 0.3, seconds: 0.4 }).subarray(44),
+          SAMPLE_RATE,
+          1,
+          16
+        ),
+        compiledStyle: 'natural',
+        latencyMs: 5,
+        seedApplied: false,
+      }),
+    });
+
+    const result = await stabilizer.generateStabilized(
+      makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 3, temperatureCap: 0.3 } }),
+      {
+        acquireSlot: async () => {
+          slotCalls += 1;
+        },
+      }
+    );
+
+    expect(slotCalls).toBe(2);
+    expect(result.stability.seed).toBeNull();
   });
 });
 

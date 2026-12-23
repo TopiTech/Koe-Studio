@@ -200,9 +200,12 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
   const app = express();
   const store = new LocalStore(baseDir);
   const datasetManager = new DatasetJobManager(baseDir, store, options?.datasetDeps);
-  const datasetReady = datasetManager.initialize();
+  const datasetReady = datasetManager.initialize().catch((err) => {
+    console.error('Initial dataset store load failed (will retry on request):', err);
+  });
   const checkFfmpeg = options?.datasetDeps?.detectFfmpeg ?? detectFfmpeg;
 
+  app.locals.store = store;
   app.locals.datasetManager = datasetManager;
   app.locals.datasetReady = datasetReady;
 
@@ -261,8 +264,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const voices = await listCustomVoices();
       res.json({ voices });
     } catch (err) {
-      console.error('Failed to list custom voices:', err);
-      res.status(500).json({ error: 'カスタムボイスの取得に失敗しました' });
+      sendGeminiError(res, err, 'カスタムボイスの取得に失敗しました');
     }
   });
 
@@ -502,7 +504,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.get('/api/datasets', async (_req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       res.json({ jobs: datasetManager.listJobs() });
     } catch (err) {
       sendDatasetError(res, err, 'データセットジョブ一覧の取得に失敗しました');
@@ -511,7 +513,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.post('/api/datasets', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       if (!isPlainObject(req.body)) {
         res.status(400).json({ error: 'リクエストボディはオブジェクトである必要があります' });
         return;
@@ -525,7 +527,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.get('/api/datasets/:id', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const job = datasetManager.getJob(req.params.id);
       if (!job) {
         res.status(404).json({ error: '指定されたジョブが見つかりません' });
@@ -539,7 +541,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.post('/api/datasets/:id/pause', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const job = await datasetManager.pauseJob(req.params.id);
       res.json({ job });
     } catch (err) {
@@ -549,7 +551,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.post('/api/datasets/:id/resume', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const job = await datasetManager.resumeJob(req.params.id);
       res.json({ job });
     } catch (err) {
@@ -559,7 +561,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.post('/api/datasets/:id/cancel', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const job = await datasetManager.cancelJob(req.params.id);
       res.json({ job });
     } catch (err) {
@@ -569,7 +571,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.post('/api/datasets/:id/retry', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const body = isPlainObject(req.body) ? req.body : {};
       let scope: 'failed' | 'flagged' = 'failed';
       if (body.scope !== undefined) {
@@ -588,7 +590,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.get('/api/datasets/:id/wav/:utteranceId', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const filePath = datasetManager.resolveUtteranceWavPath(req.params.id, req.params.utteranceId);
       if (!filePath || !(await fileAccessible(filePath))) {
         res.status(404).json({ error: '音声ファイルが見つかりません' });
@@ -612,7 +614,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
     res.on('close', onClose);
 
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       let formats: DatasetFormatId[] | undefined;
       if (req.query.formats !== undefined) {
         if (typeof req.query.formats !== 'string') {
@@ -698,7 +700,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
   app.delete('/api/datasets/:id', async (req, res) => {
     try {
-      await datasetReady;
+      await datasetManager.initialize();
       const ok = await datasetManager.deleteJob(req.params.id);
       if (!ok) {
         res.status(404).json({ error: '指定されたジョブが見つかりません' });
@@ -771,12 +773,19 @@ if (isMain) {
     if (shuttingDown) return;
     shuttingDown = true;
     const manager = app.locals.datasetManager as DatasetJobManager | undefined;
+    const storeInstance = app.locals.store as LocalStore | undefined;
     void (async () => {
       if (manager) {
         await manager.shutdown();
       }
       server.closeIdleConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.race([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ]);
+      if (storeInstance) {
+        await storeInstance.flush();
+      }
       process.exit(0);
     })();
   };

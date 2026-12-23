@@ -1,11 +1,13 @@
 import { EMOTION_OPTIONS, ROLE_OPTIONS } from '../../shared/catalog';
 import { clampSlider } from '../../shared/promptCompiler';
-import { canonicalEmotionIds } from '../../shared/stability';
+import { canonicalEmotionIds, resolveStabilityRuntime } from '../../shared/stability';
 import type {
   CustomTuningProfile,
+  DatasetJobStats,
   SpeakerMode,
   SpeakerSlot,
   VoiceControls,
+  VoicePreset,
 } from '../../shared/types';
 
 export const PACE_LABELS = ['とてもゆっくり', 'ゆっくり', '標準', 'やや速め', '早口'];
@@ -207,4 +209,81 @@ export function summarizeTuningProfile(
     parts.push('手動プロンプト');
   }
   return parts.join(' / ');
+}
+
+export function computeDatasetProgress(
+  stats: Pick<DatasetJobStats, 'total' | 'done' | 'failed'>
+): { processedPct: number; donePct: number } {
+  if (stats.total <= 0) {
+    return { processedPct: 0, donePct: 0 };
+  }
+  const processed = Math.min(stats.total, Math.max(0, stats.done + stats.failed));
+  const done = Math.min(stats.total, Math.max(0, stats.done));
+  return {
+    processedPct: Math.round((processed / stats.total) * 100),
+    donePct: Math.round((done / stats.total) * 100),
+  };
+}
+
+export function estimateDatasetGeneration(params: {
+  count: number;
+  preset: VoicePreset;
+  useTempOverride: boolean;
+  temperatureOverride: number;
+  stabilityCandidates: number;
+  concurrency: number;
+  minIntervalMs: number;
+}): {
+  effectiveCandidates: number;
+  apiCalls: number;
+  estimatedMinutes: number;
+  estimatedSizeMb: number;
+} {
+  const count = Math.max(0, Math.floor(params.count));
+  const baseStability = params.preset.stability;
+  const effectiveStability = baseStability
+    ? {
+        ...baseStability,
+        candidates: params.stabilityCandidates,
+        temperatureCap: params.useTempOverride
+          ? Math.max(
+              baseStability.temperatureCap,
+              Math.max(0, Math.min(2, params.temperatureOverride))
+            )
+          : baseStability.temperatureCap,
+      }
+    : null;
+
+  const runtime = resolveStabilityRuntime({
+    stability: effectiveStability,
+    model: params.preset.model,
+    mode: params.preset.mode,
+    voiceName: params.preset.voiceName,
+    speakers: [],
+    controls: params.preset.controls,
+    useManualStyleOverride: params.preset.useManualStyleOverride,
+    manualStyleOverride: params.preset.manualStyleOverride,
+    temperature: params.useTempOverride ? params.temperatureOverride : params.preset.temperature,
+    useTemperature: params.useTempOverride ? true : params.preset.useTemperature,
+  });
+
+  const effectiveCandidates = runtime.applied ? runtime.candidates : 1;
+  const apiCalls = count * effectiveCandidates;
+  if (count === 0) {
+    return {
+      effectiveCandidates,
+      apiCalls: 0,
+      estimatedMinutes: 0,
+      estimatedSizeMb: 0,
+    };
+  }
+  const perCallSec = Math.max(3.5 / Math.max(1, params.concurrency), params.minIntervalMs / 1000);
+  const estimatedMinutes = Math.max(1, Math.ceil((apiCalls * perCallSec) / 60));
+  const estimatedSizeMb = Math.max(1, Math.round(count * 0.19));
+  return {
+    effectiveCandidates,
+    apiCalls,
+    estimatedMinutes,
+    estimatedSizeMb,
+  };
 }

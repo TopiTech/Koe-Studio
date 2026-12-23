@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { normalizeGeminiAudioToWav, wrapPcmAsWav } from '../server/audio';
-import { generateGeminiTts, parseGeminiErrorResponse } from '../server/gemini';
+import { generateGeminiTts, listCustomVoices, parseGeminiErrorResponse } from '../server/gemini';
 import { LocalStore, StoreValidationError } from '../server/store';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import {
@@ -514,5 +514,119 @@ describe('LocalStore', () => {
     // Reload from disk verifies persistence
     const reloaded = (await store.listPresets()).find((p) => p.id === created.id);
     expect(reloaded?.customTunings).toHaveLength(4);
+  });
+
+  it('recovers from corrupted JSON files, sanitizes malformed take fingerprints, and cleans orphaned tmp files', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-corrupt-'));
+    tempDirs.push(tmp);
+    const dataDir = path.join(tmp, 'data');
+    await fs.mkdir(path.join(dataDir, 'audio'), { recursive: true });
+
+    // Seed corrupted presets.json, history.json with broken fingerprint, and an orphaned .tmp file
+    await fs.writeFile(path.join(dataDir, 'presets.json'), '{broken json', 'utf8');
+    await fs.writeFile(
+      path.join(dataDir, 'history.json'),
+      JSON.stringify([
+        {
+          id: 'take-1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          presetId: 'p1',
+          presetName: 'Test',
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceSummary: 'Kore',
+          temperature: 0.5,
+          script: 'hello',
+          compiledStyle: 'natural',
+          audioUrl: '/api/audio/take-1.wav',
+          byteLength: 100,
+          durationSec: 1,
+          latencyMs: 50,
+          fingerprint: { version: 1, bandEnergies: 'not-an-array' },
+        },
+      ]),
+      'utf8'
+    );
+    await fs.writeFile(path.join(dataDir, 'history.json.2cbba8e1.tmp'), 'stale', 'utf8');
+
+    const store = new LocalStore(tmp);
+    const presets = await store.listPresets();
+    expect(presets.length).toBeGreaterThanOrEqual(5);
+
+    const takes = await store.listTakes();
+    expect(takes).toHaveLength(1);
+    expect(takes[0].fingerprint).toBeNull();
+
+    const files = await fs.readdir(dataDir);
+    expect(files.some((f) => f.endsWith('.tmp'))).toBe(false);
+    expect(files.some((f) => f.startsWith('presets.json.corrupt.'))).toBe(true);
+
+    // Corrupted history.json also recovers cleanly
+    await fs.writeFile(path.join(dataDir, 'history.json'), 'not valid json', 'utf8');
+    expect(await store.listTakes()).toEqual([]);
+    await store.flush();
+  });
+
+  it('surfaces Gemini API errors from listCustomVoices and reports seedApplied=false on seed fallback', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    try {
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ error: { message: 'API key invalid' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      await expect(listCustomVoices()).rejects.toMatchObject({ status: 401 });
+
+      let callNum = 0;
+      const wavBytes = wrapPcmAsWav(Buffer.alloc(4800, 1), 24000, 1, 16).buffer.toString('base64');
+      globalThis.fetch = async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Unknown name "seed" in generationConfig' } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ inlineData: { mimeType: 'audio/wav', data: wavBytes } }] } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const res = await generateGeminiTts({
+        model: 'gemini-3.8-flash-seed-fallback-test',
+        mode: 'single',
+        voiceName: 'Kore',
+        speakers: [],
+        temperature: 0.3,
+        useTemperature: true,
+        controls: DEFAULT_CONTROLS,
+        useManualStyleOverride: false,
+        manualStyleOverride: '',
+        script: 'テスト',
+        stability: {
+          enabled: true,
+          seed: 42,
+          candidates: 1,
+          temperatureCap: 0.3,
+          loudnessNormalize: false,
+          driftGuard: false,
+          maxDrift: 0.35,
+          anchorFingerprint: null,
+        },
+      });
+      expect(callNum).toBe(2);
+      expect(res.seedApplied).toBe(false);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
   });
 });

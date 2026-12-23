@@ -19,6 +19,7 @@ import type {
   DatasetFormatId,
   VoicePreset,
 } from '../../shared/types';
+import { estimateDatasetGeneration } from '../utils/studioHelpers';
 
 const STORAGE_KEY_FORMATS = 'koe-studio:dataset-formats';
 const MAX_CUSTOM_TXT_BYTES = 2 * 1024 * 1024;
@@ -161,17 +162,27 @@ export function DatasetExportDialog({
     }
   };
 
-  const estimatedMinutes = useMemo(() => {
-    const count = effectiveEntries.length;
-    if (count === 0) return 0;
-    const perCallSec = Math.max(3.5 / Math.max(1, concurrency), minIntervalMs / 1000);
-    return Math.max(1, Math.ceil((count * perCallSec) / 60));
-  }, [effectiveEntries.length, concurrency, minIntervalMs]);
-
-  const estimatedSizeMb = useMemo(() => {
-    // Master 24kHz mono 16-bit ~= 48KB/s, average ~4s/utterance => ~0.19MB/utterance
-    return Math.max(1, Math.round(effectiveEntries.length * 0.19));
-  }, [effectiveEntries.length]);
+  const estimate = useMemo(
+    () =>
+      estimateDatasetGeneration({
+        count: effectiveEntries.length,
+        preset,
+        useTempOverride,
+        temperatureOverride,
+        stabilityCandidates,
+        concurrency,
+        minIntervalMs,
+      }),
+    [
+      effectiveEntries.length,
+      preset,
+      useTempOverride,
+      temperatureOverride,
+      stabilityCandidates,
+      concurrency,
+      minIntervalMs,
+    ]
+  );
 
   const normalizedSlug = sanitizeSpeakerSlug(speakerSlug, preset.voiceName);
 
@@ -555,13 +566,13 @@ export function DatasetExportDialog({
           <div className="estimate-bar">
             <span>
               発話数: <strong className="mono">{effectiveEntries.length}</strong> 件 / API回数:{' '}
-              <strong className="mono">{effectiveEntries.length * stabilityCandidates}</strong> 回
+              <strong className="mono">{estimate.apiCalls}</strong> 回
             </span>
             <span>
-              所要時間目安: <strong className="mono">約 {estimatedMinutes} 分</strong>
+              所要時間目安: <strong className="mono">約 {estimate.estimatedMinutes} 分</strong>
             </span>
             <span>
-              マスター容量目安: <strong className="mono">約 {estimatedSizeMb} MB</strong>
+              マスター容量目安: <strong className="mono">約 {estimate.estimatedSizeMb} MB</strong>
             </span>
           </div>
 

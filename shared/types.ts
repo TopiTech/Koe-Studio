@@ -231,6 +231,8 @@ export interface DatasetUtterance {
   kana?: string;
   status: UtteranceStatus;
   attempts: number;
+  /** Number of quality/manual retries (used for deterministic seed offset, excluding transient API retries) */
+  qualityRetries?: number;
   durationSec?: number;
   rmsDb?: number;
   peakDb?: number;

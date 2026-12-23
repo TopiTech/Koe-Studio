@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -18,12 +19,19 @@ import type {
   DatasetJobSummary,
 } from '../../shared/types';
 import { api } from '../api';
+import { computeDatasetProgress } from '../utils/studioHelpers';
 
 interface DatasetJobsPanelProps {
   jobs: DatasetJobSummary[];
   hasFfmpeg: boolean;
   onRefresh: () => Promise<void>;
-  onPlayUtterance: (jobId: string, jobName: string, utteranceId: string, text: string) => void;
+  onPlayUtterance: (
+    jobId: string,
+    jobName: string,
+    utteranceId: string,
+    text: string,
+    updatedAt?: string
+  ) => void;
   onToast: (msg: string) => void;
   onError: (msg: string) => void;
 }
@@ -64,7 +72,9 @@ export function DatasetJobsPanel({
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
   const [downloadFormatsMap, setDownloadFormatsMap] = useState<Record<string, DatasetFormatId[]>>({});
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
   const busySetRef = useRef(new Set<string>());
+  const downloadingSetRef = useRef(new Set<string>());
   const detailsRef = useRef(details);
   detailsRef.current = details;
   const onErrorRef = useRef(onError);
@@ -164,6 +174,76 @@ export function DatasetJobsPanel({
     setExpandedId((prev) => (prev === jobId ? null : jobId));
   };
 
+  const handleDownloadZip = async (job: DatasetJobSummary, formats: DatasetFormatId[]) => {
+    if (formats.length === 0 || downloadingSetRef.current.has(job.id)) return;
+    downloadingSetRef.current.add(job.id);
+    setDownloadingIds((prev) => ({ ...prev, [job.id]: true }));
+    try {
+      const url = api.getDatasetDownloadUrl(
+        job.id,
+        formats,
+        hasFfmpeg ? job.options.sbv2SampleRate : 24000,
+        hasFfmpeg ? job.options.rvcSampleRate : 24000
+      );
+      const res = await fetch(url);
+      if (!res.ok) {
+        let errorMsg = `ZIPダウンロードに失敗しました (HTTP ${res.status})`;
+        const text = await res.text().catch(() => '');
+        if (text) {
+          try {
+            const parsed: unknown = JSON.parse(text);
+            if (
+              typeof parsed === 'object' &&
+              parsed !== null &&
+              'error' in parsed &&
+              typeof (parsed as { error?: unknown }).error === 'string'
+            ) {
+              errorMsg = (parsed as { error: string }).error;
+            }
+          } catch {
+            // Keep HTTP status fallback
+          }
+        }
+        onError(errorMsg);
+        return;
+      }
+
+      const blob = await res.blob();
+      let filename = `${job.options.speakerSlug}.zip`;
+      const disposition = res.headers.get('content-disposition') || '';
+      const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const asciiMatch = disposition.match(/filename="([^"]+)"/i);
+      if (utf8Match?.[1]) {
+        try {
+          filename = decodeURIComponent(utf8Match[1]);
+        } catch {
+          // Keep default filename
+        }
+      } else if (asciiMatch?.[1]) {
+        filename = asciiMatch[1];
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      onToast(`データセット ZIP（${filename}）をダウンロードしました`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'ZIPダウンロードに失敗しました');
+    } finally {
+      downloadingSetRef.current.delete(job.id);
+      setDownloadingIds((prev) => {
+        const next = { ...prev };
+        delete next[job.id];
+        return next;
+      });
+    }
+  };
+
   if (jobs.length === 0) {
     return (
       <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', padding: '6px 0' }}>
@@ -176,12 +256,13 @@ export function DatasetJobsPanel({
     <div className="job-list">
       {jobs.map((job) => {
         const { stats } = job;
-        const pct = stats.total > 0 ? Math.round(((stats.done + stats.failed) / stats.total) * 100) : 0;
+        const { processedPct, donePct } = computeDatasetProgress(stats);
         const isActive = job.status === 'running' || job.status === 'queued';
         const isExpanded = expandedId === job.id;
         const detail = details[job.id];
         const dlFormats = getDownloadFormats(job);
         const busy = Boolean(busyIds[job.id]);
+        const downloading = Boolean(downloadingIds[job.id]);
 
         return (
           <div key={job.id} className={`job-card ${isActive ? 'active' : ''}`}>
@@ -200,13 +281,13 @@ export function DatasetJobsPanel({
             <div className="progress-track" aria-label="生成進捗">
               <div
                 className={`progress-fill status-${job.status}`}
-                style={{ width: `${pct}%` }}
+                style={{ width: `${processedPct}%` }}
               />
             </div>
 
             <div className="job-metrics mono">
               <span>
-                {stats.done}/{stats.total} 完了 ({pct}%)
+                {stats.done}/{stats.total} 完了 ({stats.failed > 0 ? `処理 ${processedPct}%` : `${donePct}%`})
               </span>
               {stats.failed > 0 && (
                 <span style={{ color: 'var(--accent-record)' }}>失敗 {stats.failed}</span>
@@ -376,26 +457,15 @@ export function DatasetJobsPanel({
                     );
                   })}
                 </div>
-                <a
-                  className={`btn btn-primary btn-sm ${dlFormats.length === 0 ? 'btn-link-disabled' : ''}`}
-                  download={`${job.options.speakerSlug}.zip`}
-                  href={
-                    dlFormats.length > 0
-                      ? api.getDatasetDownloadUrl(
-                          job.id,
-                          dlFormats,
-                          hasFfmpeg ? job.options.sbv2SampleRate : 24000,
-                          hasFfmpeg ? job.options.rvcSampleRate : 24000
-                        )
-                      : undefined
-                  }
-                  onClick={(e) => {
-                    if (dlFormats.length === 0) e.preventDefault();
-                  }}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={dlFormats.length === 0 || downloading}
+                  onClick={() => void handleDownloadZip(job, dlFormats)}
                 >
-                  <Download size={12} />
-                  ZIP ({stats.done}文)
-                </a>
+                  {downloading ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                  {downloading ? '準備中...' : `ZIP (${stats.done}文)`}
+                </button>
               </div>
             )}
 
@@ -446,7 +516,9 @@ export function DatasetJobsPanel({
                               className="btn btn-ghost btn-icon utterance-play"
                               title="試聴"
                               aria-label={`${u.id} を試聴`}
-                              onClick={() => onPlayUtterance(job.id, job.preset.name, u.id, u.text)}
+                              onClick={() =>
+                                onPlayUtterance(job.id, job.preset.name, u.id, u.text, u.updatedAt)
+                              }
                             >
                               <Play size={11} />
                             </button>

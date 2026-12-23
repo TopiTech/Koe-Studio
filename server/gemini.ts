@@ -123,6 +123,8 @@ export interface TtsGenerationResult {
   wav: NormalizedWav;
   compiledStyle: string;
   latencyMs: number;
+  /** Whether generationConfig.seed was actually sent (false when omitted as unsupported) */
+  seedApplied?: boolean;
   /** Acoustic fingerprint of the returned audio (set by the stabilizer) */
   fingerprint?: VoiceFingerprint | null;
   /** Anti-variance report (set by the stabilizer) */
@@ -423,6 +425,7 @@ export async function generateGeminiTts(
     wav,
     compiledStyle: payload.compiledStyle,
     latencyMs,
+    seedApplied: 'seed' in generationConfig,
   };
 }
 
@@ -461,21 +464,42 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
+  let res: Response;
+  let parsed: unknown;
   try {
-    const res = await fetch(`${GEMINI_API_BASE}/voices?pageSize=200`, {
+    res = await fetch(`${GEMINI_API_BASE}/voices?pageSize=200`, {
       headers: { 'x-goog-api-key': apiKey },
       signal: controller.signal,
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { voices?: RawApiVoice[] };
-    return (data.voices || [])
-      .filter((v) => v.id && (v.type === 'prompted' || v.id.startsWith('voice_')))
-      .map(mapCustomVoice);
-  } catch {
-    return [];
+    parsed = await res.json().catch((parseErr: unknown) => {
+      if (isAbortError(parseErr) || controller.signal.aborted) {
+        throw parseErr;
+      }
+      return {};
+    });
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw new GeminiApiError('カスタムボイス一覧の取得がタイムアウトしました。', {
+        status: 408,
+        retryable: true,
+      });
+    }
+    throw new GeminiApiError(
+      `カスタムボイス一覧の取得接続エラー: ${err instanceof Error ? err.message : String(err)}`,
+      { status: 0, retryable: true }
+    );
   } finally {
     clearTimeout(timer);
   }
+
+  if (!res.ok) {
+    throw parseGeminiErrorResponse(res.status, res.headers.get('retry-after'), parsed);
+  }
+
+  const data = isPlainObject(parsed) ? (parsed as { voices?: RawApiVoice[] }) : {};
+  return (Array.isArray(data.voices) ? data.voices : [])
+    .filter((v) => v.id && (v.type === 'prompted' || v.id.startsWith('voice_')))
+    .map(mapCustomVoice);
 }
 
 export async function createDesignedVoice(
@@ -564,13 +588,7 @@ export async function createDesignedVoice(
   }
 
   if (!res.ok) {
-    throw new GeminiApiError(
-      `Voice Design API エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`,
-      {
-        status: res.status,
-        retryable: res.status === 429 || res.status >= 500,
-      }
-    );
+    throw parseGeminiErrorResponse(res.status, res.headers.get('retry-after'), data);
   }
 
   const voice = mapCustomVoice(data);
@@ -645,12 +663,6 @@ export async function deleteCustomVoice(voiceId: string): Promise<void> {
   }
 
   if (!res.ok) {
-    throw new GeminiApiError(
-      `カスタムボイス削除エラー (${res.status}): ${data.error?.message || `HTTP ${res.status}`}`,
-      {
-        status: res.status,
-        retryable: res.status === 429 || res.status >= 500,
-      }
-    );
+    throw parseGeminiErrorResponse(res.status, res.headers.get('retry-after'), data);
   }
 }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
+import { DEFAULT_CONTROLS } from '../shared/catalog';
 import { isValidCorpusPresetId, resolveCorpusEntries } from '../shared/corpus/ita';
 import {
   buildCoeiroinkTranscripts,
@@ -16,7 +17,7 @@ import {
   isValidDatasetFormatId,
   sanitizeSpeakerSlug,
 } from '../shared/datasetFormats';
-import { compileStyleInstruction } from '../shared/promptCompiler';
+import { clampSlider, compileStyleInstruction } from '../shared/promptCompiler';
 import {
   cloneStability,
   derivePresetSeed,
@@ -46,10 +47,15 @@ import {
   postProcessDatasetWav,
   resampleWavWithFfmpeg,
 } from './audio';
-import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
+import {
+  cleanupOrphanedTempFiles,
+  isPlainObject,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from './fsUtil';
 import { GeminiApiError, type TtsGenerationResult } from './gemini';
 import type { LocalStore } from './store';
-import { generateStabilizedTts } from './ttsService';
+import { generateStabilizedTts, type StabilizedGenerateOptions } from './ttsService';
 import { writeZipToStream, type ZipEntryInput } from './zip';
 
 const JOB_ID_RE = /^ds-[a-z0-9-]+$/;
@@ -74,7 +80,10 @@ export class DatasetHttpError extends Error {
 }
 
 export interface DatasetJobDeps {
-  generate?: (req: GenerateTtsRequest, options?: { signal?: AbortSignal }) => Promise<TtsGenerationResult>;
+  generate?: (
+    req: GenerateTtsRequest,
+    options?: StabilizedGenerateOptions
+  ) => Promise<TtsGenerationResult>;
   detectFfmpeg?: () => Promise<boolean>;
   resample?: (wavBuffer: Buffer, targetSampleRate: number, signal?: AbortSignal) => Promise<Buffer>;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -235,9 +244,110 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
   if (!Array.isArray(job.options.formats)) {
     job.options.formats = [];
     dirty = true;
+  } else {
+    const validFormats = job.options.formats.filter(
+      (f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f)
+    );
+    if (validFormats.length !== job.options.formats.length) {
+      job.options.formats = validFormats;
+      dirty = true;
+    }
   }
+  const safeSlug = sanitizeSpeakerSlug(
+    typeof job.options.speakerSlug === 'string' ? job.options.speakerSlug : '',
+    typeof job.preset.voiceName === 'string' ? job.preset.voiceName : 'speaker'
+  );
+  if (job.options.speakerSlug !== safeSlug) {
+    job.options.speakerSlug = safeSlug;
+    dirty = true;
+  }
+  const safeConcurrency =
+    typeof job.options.concurrency === 'number' && Number.isFinite(job.options.concurrency)
+      ? Math.max(1, Math.min(3, Math.floor(job.options.concurrency)))
+      : 1;
+  if (job.options.concurrency !== safeConcurrency) {
+    job.options.concurrency = safeConcurrency;
+    dirty = true;
+  }
+  const safeInterval =
+    typeof job.options.minIntervalMs === 'number' && Number.isFinite(job.options.minIntervalMs)
+      ? Math.max(0, Math.min(60000, Math.floor(job.options.minIntervalMs)))
+      : 1500;
+  if (job.options.minIntervalMs !== safeInterval) {
+    job.options.minIntervalMs = safeInterval;
+    dirty = true;
+  }
+  const safeSbv2Rate: 24000 | 44100 = job.options.sbv2SampleRate === 44100 ? 44100 : 24000;
+  if (job.options.sbv2SampleRate !== safeSbv2Rate) {
+    job.options.sbv2SampleRate = safeSbv2Rate;
+    dirty = true;
+  }
+  const safeRvcRate: 24000 | 40000 | 48000 =
+    job.options.rvcSampleRate === 40000 || job.options.rvcSampleRate === 48000
+      ? job.options.rvcSampleRate
+      : 24000;
+  if (job.options.rvcSampleRate !== safeRvcRate) {
+    job.options.rvcSampleRate = safeRvcRate;
+    dirty = true;
+  }
+  const safeMaxRetries =
+    typeof job.options.maxQualityRetries === 'number' &&
+    Number.isFinite(job.options.maxQualityRetries)
+      ? Math.max(0, Math.min(5, Math.floor(job.options.maxQualityRetries)))
+      : MAX_QUALITY_RETRIES;
+  if (job.options.maxQualityRetries !== safeMaxRetries) {
+    job.options.maxQualityRetries = safeMaxRetries;
+    dirty = true;
+  }
+
+  const rawControls = isPlainObject(job.preset.controls) ? job.preset.controls : null;
+  const normalizedControls = {
+    pace:
+      rawControls && typeof rawControls.pace === 'number'
+        ? clampSlider(rawControls.pace, -2, 2)
+        : DEFAULT_CONTROLS.pace,
+    pitchTone:
+      rawControls && typeof rawControls.pitchTone === 'number'
+        ? clampSlider(rawControls.pitchTone, -2, 2)
+        : DEFAULT_CONTROLS.pitchTone,
+    energy:
+      rawControls && typeof rawControls.energy === 'number'
+        ? clampSlider(rawControls.energy, -2, 2)
+        : DEFAULT_CONTROLS.energy,
+    expressiveness:
+      rawControls && typeof rawControls.expressiveness === 'number'
+        ? clampSlider(rawControls.expressiveness, -2, 2)
+        : DEFAULT_CONTROLS.expressiveness,
+    intimacy:
+      rawControls && typeof rawControls.intimacy === 'number'
+        ? clampSlider(rawControls.intimacy, -1, 1)
+        : DEFAULT_CONTROLS.intimacy,
+    emotions:
+      rawControls && Array.isArray(rawControls.emotions)
+        ? rawControls.emotions.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        : [...DEFAULT_CONTROLS.emotions],
+    role: rawControls && typeof rawControls.role === 'string' ? rawControls.role : DEFAULT_CONTROLS.role,
+    accent: rawControls && typeof rawControls.accent === 'string' ? rawControls.accent : DEFAULT_CONTROLS.accent,
+    customStyle:
+      rawControls && typeof rawControls.customStyle === 'string'
+        ? rawControls.customStyle
+        : DEFAULT_CONTROLS.customStyle,
+  };
+  if (!rawControls || !Array.isArray(rawControls.emotions)) {
+    dirty = true;
+  }
+  job.preset.controls = normalizedControls;
+
   const normalizedStability = sanitizeStability(job.preset.stability);
   job.preset.stability = normalizedStability;
+
+  if (job.anchorFingerprint !== undefined && job.anchorFingerprint !== null) {
+    if (!isValidFingerprint(job.anchorFingerprint)) {
+      job.anchorFingerprint = null;
+      dirty = true;
+    }
+  }
+
   const normalizedUtterances: DatasetUtterance[] = [];
   for (const raw of job.utterances) {
     if (
@@ -291,6 +401,7 @@ export class DatasetJobManager {
   private readonly runners = new Map<string, Promise<void>>();
   private readonly persistQueues = new Map<string, Promise<void>>();
   private readonly jobLocks = new Map<string, Promise<void>>();
+  private readonly activeDownloads = new Map<string, number>();
   private initPromise: Promise<void> | null = null;
   private initialized = false;
 
@@ -395,6 +506,10 @@ export class DatasetJobManager {
 
     for (const entry of entries) {
       if (!JOB_ID_RE.test(entry)) continue;
+      await Promise.all([
+        cleanupOrphanedTempFiles(this.jobDir(entry)),
+        cleanupOrphanedTempFiles(this.wavDir(entry)),
+      ]);
       const file = this.jobFile(entry);
       try {
         const raw = await fs.readFile(file, 'utf8');
@@ -880,11 +995,16 @@ export class DatasetJobManager {
       }
 
       utterance.attempts += 1;
-      const retryOffset = Math.max(0, utterance.attempts - 1);
+      const baseQualityRetries =
+        typeof utterance.qualityRetries === 'number' && Number.isFinite(utterance.qualityRetries)
+          ? Math.max(0, Math.floor(utterance.qualityRetries))
+          : 0;
+      const retryOffset = baseQualityRetries + qualityAttempt;
       let result: TtsGenerationResult;
       try {
         result = await this.generate(this.buildTtsRequest(job, utterance.text, retryOffset), {
           signal: controller.signal,
+          acquireSlot: (sig) => waitForSlot(sig ?? controller.signal),
         });
       } catch (err) {
         if (isAbortError(err) || controller.signal.aborted) {
@@ -1039,6 +1159,9 @@ export class DatasetJobManager {
     }
 
     utterance.status = 'done';
+    if (qualityAttempt > 0) {
+      utterance.qualityRetries = (utterance.qualityRetries ?? 0) + qualityAttempt;
+    }
     utterance.durationSec = bestCandidate.durationSec;
     utterance.rmsDb = bestCandidate.rmsDb;
     utterance.peakDb = bestCandidate.peakDb;
@@ -1159,6 +1282,12 @@ export class DatasetJobManager {
       if (current.status === 'cancelled') {
         throw new DatasetHttpError(400, '中止されたジョブは再生成できません。');
       }
+      if ((this.activeDownloads.get(jobId) ?? 0) > 0) {
+        throw new DatasetHttpError(
+          409,
+          'ZIPダウンロードが進行中のため再生成を開始できません。完了後に再試行してください。'
+        );
+      }
 
       let targets = 0;
       for (const u of current.utterances) {
@@ -1167,6 +1296,9 @@ export class DatasetJobManager {
         if (matches) {
           u.status = 'pending';
           u.error = undefined;
+          if (scope === 'flagged') {
+            u.qualityRetries = (u.qualityRetries ?? 0) + 1;
+          }
           targets += 1;
         }
       }
@@ -1192,6 +1324,12 @@ export class DatasetJobManager {
     return this.withJobLock(jobId, async () => {
       const job = this.jobs.get(jobId);
       if (!job) return false;
+      if ((this.activeDownloads.get(jobId) ?? 0) > 0) {
+        throw new DatasetHttpError(
+          409,
+          'ZIPダウンロードが進行中のため削除できません。完了後に再試行してください。'
+        );
+      }
 
       this.jobs.delete(jobId);
       this.controllers.get(jobId)?.abort();
@@ -1211,69 +1349,71 @@ export class DatasetJobManager {
     opts: DatasetDownloadOptions
   ): Promise<PreparedDatasetZip> {
     this.assertJobId(jobId);
-    const job = this.jobs.get(jobId);
-    if (!job) throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');
+    return this.withJobLock(jobId, async () => {
+      const job = this.jobs.get(jobId);
+      if (!job) throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');
 
-    const rawFormats = opts.formats === undefined ? job.options.formats : opts.formats;
-    const invalidFormat = rawFormats.find(
-      (f) => typeof f !== 'string' || !isValidDatasetFormatId(f)
-    );
-    if (invalidFormat !== undefined) {
-      throw new DatasetHttpError(400, `不正な出力形式が指定されました: ${String(invalidFormat)}`);
-    }
-    const formats = [...new Set(rawFormats.filter((f): f is DatasetFormatId => isValidDatasetFormatId(f)))];
-    if (formats.length === 0) {
-      throw new DatasetHttpError(400, 'ダウンロードする出力ツールを1つ以上選択してください。');
-    }
-
-    const sbv2SampleRate: 24000 | 44100 =
-      opts.sbv2SampleRate === 44100 ? 44100 : opts.sbv2SampleRate === 24000 ? 24000 : job.options.sbv2SampleRate;
-    const rvcSampleRate: 24000 | 40000 | 48000 =
-      opts.rvcSampleRate === 40000 || opts.rvcSampleRate === 48000 || opts.rvcSampleRate === 24000
-        ? opts.rvcSampleRate
-        : job.options.rvcSampleRate;
-
-    const needsFfmpeg =
-      formats.includes('piper') ||
-      formats.includes('coeiroink') ||
-      (formats.includes('sbv2') && sbv2SampleRate !== 24000) ||
-      (formats.includes('rvc') && rvcSampleRate !== 24000);
-
-    if (needsFfmpeg && !(await this.checkFfmpeg())) {
-      throw new DatasetHttpError(
-        400,
-        '選択した出力形式のリサンプリングには ffmpeg が必要です。ffmpeg をインストールするか 24kHz 形式のみを選択してください。'
+      const rawFormats = opts.formats === undefined ? job.options.formats : opts.formats;
+      const invalidFormat = rawFormats.find(
+        (f) => typeof f !== 'string' || !isValidDatasetFormatId(f)
       );
-    }
-
-    const includedUtterances: DatasetUtterance[] = [];
-    for (const u of job.utterances) {
-      if (u.status === 'done' && (await this.fileExists(this.wavFile(job.id, u.id)))) {
-        includedUtterances.push({ ...u, flags: [...u.flags] });
+      if (invalidFormat !== undefined) {
+        throw new DatasetHttpError(400, `不正な出力形式が指定されました: ${String(invalidFormat)}`);
       }
-    }
+      const formats = [...new Set(rawFormats.filter((f): f is DatasetFormatId => isValidDatasetFormatId(f)))];
+      if (formats.length === 0) {
+        throw new DatasetHttpError(400, 'ダウンロードする出力ツールを1つ以上選択してください。');
+      }
 
-    if (includedUtterances.length === 0) {
-      throw new DatasetHttpError(400, '完了済みの音声ファイルがまだありません。');
-    }
+      const sbv2SampleRate: 24000 | 44100 =
+        opts.sbv2SampleRate === 44100 ? 44100 : opts.sbv2SampleRate === 24000 ? 24000 : job.options.sbv2SampleRate;
+      const rvcSampleRate: 24000 | 40000 | 48000 =
+        opts.rvcSampleRate === 40000 || opts.rvcSampleRate === 48000 || opts.rvcSampleRate === 24000
+          ? opts.rvcSampleRate
+          : job.options.rvcSampleRate;
 
-    const speakerSlug = sanitizeSpeakerSlug(
-      opts.speakerSlug || job.options.speakerSlug,
-      job.options.speakerSlug
-    );
-    const stamp = formatTimestampForPath(this.now());
-    const rootDir = `${speakerSlug}_${stamp}`;
+      const needsFfmpeg =
+        formats.includes('piper') ||
+        formats.includes('coeiroink') ||
+        (formats.includes('sbv2') && sbv2SampleRate !== 24000) ||
+        (formats.includes('rvc') && rvcSampleRate !== 24000);
 
-    return {
-      filename: `${rootDir}.zip`,
-      rootDir,
-      job: cloneDetail(job),
-      formats,
-      speakerSlug,
-      sbv2SampleRate,
-      rvcSampleRate,
-      includedUtterances,
-    };
+      if (needsFfmpeg && !(await this.checkFfmpeg())) {
+        throw new DatasetHttpError(
+          400,
+          '選択した出力形式のリサンプリングには ffmpeg が必要です。ffmpeg をインストールするか 24kHz 形式のみを選択してください。'
+        );
+      }
+
+      const includedUtterances: DatasetUtterance[] = [];
+      for (const u of job.utterances) {
+        if (u.status === 'done' && (await this.fileExists(this.wavFile(job.id, u.id)))) {
+          includedUtterances.push({ ...u, flags: [...u.flags] });
+        }
+      }
+
+      if (includedUtterances.length === 0) {
+        throw new DatasetHttpError(400, '完了済みの音声ファイルがまだありません。');
+      }
+
+      const speakerSlug = sanitizeSpeakerSlug(
+        opts.speakerSlug || job.options.speakerSlug,
+        job.options.speakerSlug
+      );
+      const stamp = formatTimestampForPath(this.now());
+      const rootDir = `${speakerSlug}_${stamp}`;
+
+      return {
+        filename: `${rootDir}.zip`,
+        rootDir,
+        job: cloneDetail(job),
+        formats,
+        speakerSlug,
+        sbv2SampleRate,
+        rvcSampleRate,
+        includedUtterances,
+      };
+    });
   }
 
   async streamDatasetZip(
@@ -1286,159 +1426,172 @@ export class DatasetJobManager {
     const manager = this;
     const mtime = this.now();
 
-    const assertNotAborted = () => {
-      if (signal?.aborted) {
-        const err = new Error('ダウンロードが中断されました。');
-        err.name = 'AbortError';
-        throw err;
+    this.activeDownloads.set(job.id, (this.activeDownloads.get(job.id) ?? 0) + 1);
+    try {
+      if (!this.jobs.has(job.id)) {
+        throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');
       }
-    };
-
-    async function* generateEntries(): AsyncGenerator<ZipEntryInput> {
-      assertNotAborted();
-      const exportRates = { sbv2SampleRate, rvcSampleRate, speakerSlug };
-
-      // Common metadata files
-      yield {
-        name: `${rootDir}/manifest.json`,
-        data: Buffer.from(
-          buildDatasetManifest(job, formats, includedUtterances, exportRates),
-          'utf8'
-        ),
-        mtime,
-      };
-      yield {
-        name: `${rootDir}/transcripts.jsonl`,
-        data: Buffer.from(buildTranscriptsJsonl(includedUtterances), 'utf8'),
-        mtime,
-      };
-      yield {
-        name: `${rootDir}/README.txt`,
-        data: Buffer.from(
-          buildDatasetReadme(job, formats, speakerSlug, { sbv2SampleRate, rvcSampleRate }),
-          'utf8'
-        ),
-        mtime,
-      };
-
-      const hasSbv2 = formats.includes('sbv2');
-      const hasGptSovits = formats.includes('gpt-sovits');
-      const hasPiper = formats.includes('piper');
-      const hasCoeiroink = formats.includes('coeiroink');
-      const hasRvc = formats.includes('rvc');
-
-      if (hasSbv2) {
-        yield {
-          name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/esd.list`,
-          data: Buffer.from(buildSbv2EsdList(includedUtterances, speakerSlug), 'utf8'),
-          mtime,
-        };
-      }
-      if (hasGptSovits) {
-        yield {
-          name: `${rootDir}/gpt-sovits/train.list`,
-          data: Buffer.from(buildGptSovitsTrainList(includedUtterances, speakerSlug), 'utf8'),
-          mtime,
-        };
-        yield {
-          name: `${rootDir}/gpt-sovits/rewrite_paths.py`,
-          data: Buffer.from(buildGptSovitsRewriteScript(speakerSlug), 'utf8'),
-          mtime,
-        };
-      }
-      if (hasPiper) {
-        yield {
-          name: `${rootDir}/piper/metadata.csv`,
-          data: Buffer.from(buildPiperMetadataCsv(includedUtterances), 'utf8'),
-          mtime,
-        };
-        yield {
-          name: `${rootDir}/piper/metadata_ljspeech3.csv`,
-          data: Buffer.from(buildLjspeech3MetadataCsv(includedUtterances), 'utf8'),
-          mtime,
-        };
-      }
-      if (hasCoeiroink) {
-        yield {
-          name: `${rootDir}/coeiroink/transcripts_utf8.txt`,
-          data: Buffer.from(buildCoeiroinkTranscripts(includedUtterances), 'utf8'),
-          mtime,
-        };
-      }
-
-      const rvcBuffers: Buffer[] = [];
-
-      for (const u of includedUtterances) {
-        assertNotAborted();
-        const masterWav = await fs.readFile(manager.wavFile(job.id, u.id));
-        const resampledCache = new Map<number, Buffer>();
-        try {
-          const meta = extractPcmFromWav(masterWav);
-          if (meta.audioFormat === 1 && meta.sampleRate === 24000 && meta.channels === 1 && meta.bitDepth === 16) {
-            resampledCache.set(24000, masterWav);
-          }
-        } catch {
-          // Leave cache empty so resample reports format error cleanly
+      const assertNotAborted = () => {
+        if (signal?.aborted) {
+          const err = new Error('ダウンロードが中断されました。');
+          err.name = 'AbortError';
+          throw err;
         }
+      };
 
-        const getWavAtRate = async (rate: number): Promise<Buffer> => {
-          assertNotAborted();
-          const cached = resampledCache.get(rate);
-          if (cached) return cached;
-          const converted = await manager.resample(masterWav, rate, signal);
-          resampledCache.set(rate, converted);
-          return converted;
+      async function* generateEntries(): AsyncGenerator<ZipEntryInput> {
+        assertNotAborted();
+        const exportRates = { sbv2SampleRate, rvcSampleRate, speakerSlug };
+
+        // Common metadata files
+        yield {
+          name: `${rootDir}/manifest.json`,
+          data: Buffer.from(
+            buildDatasetManifest(job, formats, includedUtterances, exportRates),
+            'utf8'
+          ),
+          mtime,
         };
+        yield {
+          name: `${rootDir}/transcripts.jsonl`,
+          data: Buffer.from(buildTranscriptsJsonl(includedUtterances), 'utf8'),
+          mtime,
+        };
+        yield {
+          name: `${rootDir}/README.txt`,
+          data: Buffer.from(
+            buildDatasetReadme(job, formats, speakerSlug, { sbv2SampleRate, rvcSampleRate }),
+            'utf8'
+          ),
+          mtime,
+        };
+
+        const hasSbv2 = formats.includes('sbv2');
+        const hasGptSovits = formats.includes('gpt-sovits');
+        const hasPiper = formats.includes('piper');
+        const hasCoeiroink = formats.includes('coeiroink');
+        const hasRvc = formats.includes('rvc');
 
         if (hasSbv2) {
           yield {
-            name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/raw/${u.id}.wav`,
-            data: await getWavAtRate(sbv2SampleRate),
+            name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/esd.list`,
+            data: Buffer.from(buildSbv2EsdList(includedUtterances, speakerSlug), 'utf8'),
             mtime,
           };
         }
         if (hasGptSovits) {
           yield {
-            name: `${rootDir}/gpt-sovits/wavs/${u.id}.wav`,
-            data: await getWavAtRate(24000),
+            name: `${rootDir}/gpt-sovits/train.list`,
+            data: Buffer.from(buildGptSovitsTrainList(includedUtterances, speakerSlug), 'utf8'),
+            mtime,
+          };
+          yield {
+            name: `${rootDir}/gpt-sovits/rewrite_paths.py`,
+            data: Buffer.from(buildGptSovitsRewriteScript(speakerSlug), 'utf8'),
             mtime,
           };
         }
         if (hasPiper) {
           yield {
-            name: `${rootDir}/piper/wavs/${u.id}.wav`,
-            data: await getWavAtRate(22050),
+            name: `${rootDir}/piper/metadata.csv`,
+            data: Buffer.from(buildPiperMetadataCsv(includedUtterances), 'utf8'),
+            mtime,
+          };
+          yield {
+            name: `${rootDir}/piper/metadata_ljspeech3.csv`,
+            data: Buffer.from(buildLjspeech3MetadataCsv(includedUtterances), 'utf8'),
             mtime,
           };
         }
         if (hasCoeiroink) {
           yield {
-            name: `${rootDir}/coeiroink/wavs/${u.id}.wav`,
-            data: await getWavAtRate(44100),
+            name: `${rootDir}/coeiroink/transcripts_utf8.txt`,
+            data: Buffer.from(buildCoeiroinkTranscripts(includedUtterances), 'utf8'),
             mtime,
           };
         }
-        if (hasRvc) {
-          const rvcWav = await getWavAtRate(rvcSampleRate);
-          rvcBuffers.push(rvcWav);
+
+        const rvcBuffers: Buffer[] = [];
+
+        for (const u of includedUtterances) {
+          assertNotAborted();
+          const masterWav = await fs.readFile(manager.wavFile(job.id, u.id));
+          const resampledCache = new Map<number, Buffer>();
+          try {
+            const meta = extractPcmFromWav(masterWav);
+            if (meta.audioFormat === 1 && meta.sampleRate === 24000 && meta.channels === 1 && meta.bitDepth === 16) {
+              resampledCache.set(24000, masterWav);
+            }
+          } catch {
+            // Leave cache empty so resample reports format error cleanly
+          }
+
+          const getWavAtRate = async (rate: number): Promise<Buffer> => {
+            assertNotAborted();
+            const cached = resampledCache.get(rate);
+            if (cached) return cached;
+            const converted = await manager.resample(masterWav, rate, signal);
+            resampledCache.set(rate, converted);
+            return converted;
+          };
+
+          if (hasSbv2) {
+            yield {
+              name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/raw/${u.id}.wav`,
+              data: await getWavAtRate(sbv2SampleRate),
+              mtime,
+            };
+          }
+          if (hasGptSovits) {
+            yield {
+              name: `${rootDir}/gpt-sovits/wavs/${u.id}.wav`,
+              data: await getWavAtRate(24000),
+              mtime,
+            };
+          }
+          if (hasPiper) {
+            yield {
+              name: `${rootDir}/piper/wavs/${u.id}.wav`,
+              data: await getWavAtRate(22050),
+              mtime,
+            };
+          }
+          if (hasCoeiroink) {
+            yield {
+              name: `${rootDir}/coeiroink/wavs/${u.id}.wav`,
+              data: await getWavAtRate(44100),
+              mtime,
+            };
+          }
+          if (hasRvc) {
+            const rvcWav = await getWavAtRate(rvcSampleRate);
+            rvcBuffers.push(rvcWav);
+            yield {
+              name: `${rootDir}/rvc/clips/${u.id}.wav`,
+              data: rvcWav,
+              mtime,
+            };
+          }
+        }
+
+        if (hasRvc && rvcBuffers.length > 0) {
+          const fullWav = concatWavsWithSilence(rvcBuffers, RVC_SILENCE_SEC, rvcSampleRate);
           yield {
-            name: `${rootDir}/rvc/clips/${u.id}.wav`,
-            data: rvcWav,
+            name: `${rootDir}/rvc/${speakerSlug}_full.wav`,
+            data: fullWav.buffer,
             mtime,
           };
         }
       }
 
-      if (hasRvc && rvcBuffers.length > 0) {
-        const fullWav = concatWavsWithSilence(rvcBuffers, RVC_SILENCE_SEC, rvcSampleRate);
-        yield {
-          name: `${rootDir}/rvc/${speakerSlug}_full.wav`,
-          data: fullWav.buffer,
-          mtime,
-        };
+      await writeZipToStream(generateEntries(), output);
+    } finally {
+      const remaining = (this.activeDownloads.get(job.id) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeDownloads.delete(job.id);
+      } else {
+        this.activeDownloads.set(job.id, remaining);
       }
     }
-
-    await writeZipToStream(generateEntries(), output);
   }
 }

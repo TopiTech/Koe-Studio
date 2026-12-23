@@ -3,15 +3,22 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createStarterPresets, DEFAULT_CONTROLS } from '../shared/catalog';
 import { clampSlider } from '../shared/promptCompiler';
-import { cloneStability, sanitizeStability } from '../shared/stability';
+import { cloneStability, isValidFingerprint, sanitizeStability } from '../shared/stability';
 import type {
   CustomTuningProfile,
   SpeakerSlot,
   TakeRecord,
+  TakeStabilitySummary,
   VoiceControls,
   VoicePreset,
 } from '../shared/types';
-import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
+import {
+  cleanupOrphanedTempFiles,
+  isPlainObject,
+  quarantineCorruptFile,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from './fsUtil';
 
 const DEFAULT_SPEAKERS: SpeakerSlot[] = [
   { id: 's1', label: '話者A', voiceName: 'Kore', styleNote: '' },
@@ -284,26 +291,87 @@ function normalizeStoredPreset(raw: Record<string, unknown>): VoicePreset {
   };
 }
 
-function isTakeRecord(item: unknown): item is TakeRecord {
-  if (!isPlainObject(item)) return false;
-  return (
-    typeof item.id === 'string' &&
-    typeof item.createdAt === 'string' &&
-    typeof item.presetName === 'string' &&
-    typeof item.model === 'string' &&
-    (item.mode === 'single' || item.mode === 'multi') &&
-    typeof item.voiceSummary === 'string' &&
-    (item.temperature === null || (typeof item.temperature === 'number' && Number.isFinite(item.temperature))) &&
-    typeof item.script === 'string' &&
-    typeof item.compiledStyle === 'string' &&
-    typeof item.audioUrl === 'string' &&
-    typeof item.byteLength === 'number' &&
-    Number.isFinite(item.byteLength) &&
-    typeof item.durationSec === 'number' &&
-    Number.isFinite(item.durationSec) &&
-    typeof item.latencyMs === 'number' &&
-    Number.isFinite(item.latencyMs)
-  );
+function sanitizeTakeStabilitySummary(value: unknown): TakeStabilitySummary | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.applied !== 'boolean') return null;
+  const numOrNull = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+  const nonNegInt = (v: unknown, fb: number): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : fb;
+
+  return {
+    applied: value.applied,
+    seed: numOrNull(value.seed),
+    temperature: numOrNull(value.temperature),
+    candidatesRequested: nonNegInt(value.candidatesRequested, 1),
+    candidatesSucceeded: nonNegInt(value.candidatesSucceeded, 1),
+    chosenIndex: nonNegInt(value.chosenIndex, 0),
+    anchorUsed: Boolean(value.anchorUsed),
+    driftDistance: numOrNull(value.driftDistance),
+    driftWarning: Boolean(value.driftWarning),
+    loudnessNormalized: Boolean(value.loudnessNormalized),
+    cacheHit: Boolean(value.cacheHit),
+  };
+}
+
+function normalizeStoredTake(item: unknown): TakeRecord | null {
+  if (!isPlainObject(item)) return null;
+  if (
+    typeof item.id !== 'string' ||
+    typeof item.createdAt !== 'string' ||
+    typeof item.presetName !== 'string' ||
+    typeof item.model !== 'string' ||
+    (item.mode !== 'single' && item.mode !== 'multi') ||
+    typeof item.voiceSummary !== 'string' ||
+    (item.temperature !== null &&
+      (typeof item.temperature !== 'number' || !Number.isFinite(item.temperature))) ||
+    typeof item.script !== 'string' ||
+    typeof item.compiledStyle !== 'string' ||
+    typeof item.audioUrl !== 'string' ||
+    typeof item.byteLength !== 'number' ||
+    !Number.isFinite(item.byteLength) ||
+    typeof item.durationSec !== 'number' ||
+    !Number.isFinite(item.durationSec) ||
+    typeof item.latencyMs !== 'number' ||
+    !Number.isFinite(item.latencyMs)
+  ) {
+    return null;
+  }
+
+  const fingerprint = isValidFingerprint(item.fingerprint)
+    ? {
+        ...item.fingerprint,
+        bandEnergies: [...item.fingerprint.bandEnergies],
+      }
+    : null;
+  const seed =
+    typeof item.seed === 'number' && Number.isFinite(item.seed) ? item.seed : null;
+  const effectiveTemperature =
+    typeof item.effectiveTemperature === 'number' && Number.isFinite(item.effectiveTemperature)
+      ? item.effectiveTemperature
+      : null;
+  const stability = sanitizeTakeStabilitySummary(item.stability);
+
+  return {
+    id: item.id,
+    createdAt: item.createdAt,
+    presetId: typeof item.presetId === 'string' ? item.presetId : null,
+    presetName: item.presetName,
+    model: item.model,
+    mode: item.mode,
+    voiceSummary: item.voiceSummary,
+    temperature: item.temperature,
+    script: item.script,
+    compiledStyle: item.compiledStyle,
+    audioUrl: item.audioUrl,
+    byteLength: item.byteLength,
+    durationSec: item.durationSec,
+    latencyMs: item.latencyMs,
+    ...(item.fingerprint !== undefined ? { fingerprint } : {}),
+    ...(item.seed !== undefined ? { seed } : {}),
+    ...(item.effectiveTemperature !== undefined ? { effectiveTemperature } : {}),
+    ...(item.stability !== undefined ? { stability } : {}),
+  };
 }
 
 export class LocalStore {
@@ -334,6 +402,10 @@ export class LocalStore {
 
   private async doInitialize(): Promise<void> {
     await fs.mkdir(this.audioDir, { recursive: true });
+    await Promise.all([
+      cleanupOrphanedTempFiles(this.dataDir),
+      cleanupOrphanedTempFiles(this.audioDir),
+    ]);
     try {
       await fs.access(this.presetsPath);
     } catch {
@@ -345,6 +417,10 @@ export class LocalStore {
     } catch {
       await writeJsonAtomic(this.historyPath, []);
     }
+  }
+
+  async flush(): Promise<void> {
+    await Promise.allSettled([this.presetsQueue, this.historyQueue]);
   }
 
   private runWithPresetsLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -368,7 +444,19 @@ export class LocalStore {
   private async readPresetsUnlocked(): Promise<VoicePreset[]> {
     await this.ensureInitialized();
     const raw = await fs.readFile(this.presetsPath, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const backup = await quarantineCorruptFile(this.presetsPath);
+      console.error(
+        `Corrupted presets.json detected; backed up to ${backup ?? '(failed)'} and restored starter presets.`,
+        err
+      );
+      const starters = createStarterPresets();
+      await writeJsonAtomic(this.presetsPath, starters);
+      return starters;
+    }
     return Array.isArray(parsed)
       ? parsed.filter(isPlainObject).map((p) => normalizeStoredPreset(p))
       : [];
@@ -377,8 +465,25 @@ export class LocalStore {
   private async readTakesUnlocked(): Promise<TakeRecord[]> {
     await this.ensureInitialized();
     const raw = await fs.readFile(this.historyPath, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter(isTakeRecord) : [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const backup = await quarantineCorruptFile(this.historyPath);
+      console.error(
+        `Corrupted history.json detected; backed up to ${backup ?? '(failed)'} and reset history.`,
+        err
+      );
+      await writeJsonAtomic(this.historyPath, []);
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const normalized: TakeRecord[] = [];
+    for (const item of parsed) {
+      const take = normalizeStoredTake(item);
+      if (take) normalized.push(take);
+    }
+    return normalized;
   }
 
   async listPresets(): Promise<VoicePreset[]> {

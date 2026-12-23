@@ -315,25 +315,34 @@ export function fingerprintDistance(
 ): number {
   if (!isValidFingerprint(a) || !isValidFingerprint(b)) return 0;
 
+  let aBandSum = 0;
+  let bBandSum = 0;
   let bandL1 = 0;
   for (let i = 0; i < FINGERPRINT_BAND_COUNT; i++) {
+    aBandSum += a.bandEnergies[i];
+    bBandSum += b.bandEnergies[i];
     bandL1 += Math.abs(a.bandEnergies[i] - b.bandEnergies[i]);
   }
+
+  const aHasSpectrum = a.spectralCentroidHz > 0 && aBandSum > 1e-6;
+  const bHasSpectrum = b.spectralCentroidHz > 0 && bBandSum > 1e-6;
+  if (!aHasSpectrum && !bHasSpectrum) return 0;
+  if (aHasSpectrum !== bHasSpectrum) return 1;
+
   // bandEnergies sum to 1, so the maximum L1 distance is 2
   const bandTerm = Math.min(1, bandL1 / 2);
 
-  const centroidTerm =
-    a.spectralCentroidHz > 0 && b.spectralCentroidHz > 0
-      ? Math.min(
-          1,
-          Math.abs(Math.log2(a.spectralCentroidHz / b.spectralCentroidHz)) / 1.5
-        )
-      : 0;
+  const centroidTerm = Math.min(
+    1,
+    Math.abs(Math.log2(a.spectralCentroidHz / b.spectralCentroidHz)) / 1.5
+  );
 
   const pitchTerm =
     a.pitchMedianHz > 0 && b.pitchMedianHz > 0
       ? Math.min(1, Math.abs(12 * Math.log2(a.pitchMedianHz / b.pitchMedianHz)) / 6)
-      : 0;
+      : a.pitchMedianHz === 0 && b.pitchMedianHz === 0
+        ? 0
+        : 1;
 
   const pitchVarTerm = Math.min(1, Math.abs(a.pitchIqrSemitones - b.pitchIqrSemitones) / 4);
   const zcrTerm = Math.min(1, Math.abs(a.zcr - b.zcr) / 0.1);

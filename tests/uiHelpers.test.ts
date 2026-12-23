@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONTROLS, QUICK_VIBES, SAMPLE_SCRIPTS } from '../shared/catalog';
 import {
   cloneCustomTuning,
+  computeDatasetProgress,
   createCustomTuningFromDraft,
+  estimateDatasetGeneration,
   formatSampleScript,
   getActiveProSettingLabels,
   hasProOnlySettings,
@@ -10,6 +12,7 @@ import {
   summarizeTuningProfile,
   tuningMatchesDraft,
 } from '../src/utils/studioHelpers';
+import { createStarterPresets } from '../shared/catalog';
 
 describe('studio UI catalog and helpers', () => {
   it('provides valid quick vibe presets with safe control ranges', () => {
@@ -138,5 +141,61 @@ describe('studio UI catalog and helpers', () => {
     expect(summary).toContain('トーン: やや低め');
     expect(summary).toContain('張り: 熱量高め');
     expect(summary).toContain('T=0.55');
+  });
+
+  it('computes dataset progress and generation estimates accurately across stability modes', () => {
+    expect(computeDatasetProgress({ total: 0, done: 0, failed: 0 })).toEqual({
+      processedPct: 0,
+      donePct: 0,
+    });
+    expect(computeDatasetProgress({ total: 10, done: 5, failed: 5 })).toEqual({
+      processedPct: 100,
+      donePct: 50,
+    });
+    expect(computeDatasetProgress({ total: 10, done: 0, failed: 10 })).toEqual({
+      processedPct: 100,
+      donePct: 0,
+    });
+
+    const starter = createStarterPresets()[0];
+    // Stability enabled with 3 candidates and non-zero temperature multiplies apiCalls and minutes
+    const est3 = estimateDatasetGeneration({
+      count: 20,
+      preset: { ...starter, temperature: 0.5, stability: { ...starter.stability, enabled: true, temperatureCap: 0.3 } },
+      useTempOverride: false,
+      temperatureOverride: 0.35,
+      stabilityCandidates: 3,
+      concurrency: 1,
+      minIntervalMs: 1500,
+    });
+    expect(est3.effectiveCandidates).toBe(3);
+    expect(est3.apiCalls).toBe(60);
+    expect(est3.estimatedMinutes).toBeGreaterThanOrEqual(4);
+
+    // Greedy temperature=0 collapses candidates to 1
+    const estGreedy = estimateDatasetGeneration({
+      count: 20,
+      preset: { ...starter, temperature: 0, stability: { ...starter.stability, enabled: true, temperatureCap: 0 } },
+      useTempOverride: false,
+      temperatureOverride: 0,
+      stabilityCandidates: 4,
+      concurrency: 1,
+      minIntervalMs: 1500,
+    });
+    expect(estGreedy.effectiveCandidates).toBe(1);
+    expect(estGreedy.apiCalls).toBe(20);
+
+    // Stability disabled always uses 1 candidate
+    const estDisabled = estimateDatasetGeneration({
+      count: 20,
+      preset: { ...starter, stability: { ...starter.stability, enabled: false } },
+      useTempOverride: false,
+      temperatureOverride: 0.35,
+      stabilityCandidates: 4,
+      concurrency: 1,
+      minIntervalMs: 1500,
+    });
+    expect(estDisabled.effectiveCandidates).toBe(1);
+    expect(estDisabled.apiCalls).toBe(20);
   });
 });

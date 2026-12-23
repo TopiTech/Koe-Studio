@@ -975,6 +975,172 @@ describe('DatasetJobManager', () => {
     expect(pausedResult?.status).toBe('paused');
     expect(pausedResult?.pauseReason).toContain('長時間の待機');
   });
+
+  it('keeps deterministic seed across 429 RPM retries, rate-limits Best-of-N candidates, and blocks delete/retry during ZIP streaming', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-rev67-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({
+      name: 'Rate & Lock Test',
+      mode: 'single',
+      voiceName: 'Kore',
+      stability: {
+        enabled: true,
+        seed: 7777,
+        candidates: 3,
+        temperatureCap: 0.3,
+        loudnessNormalize: true,
+        driftGuard: true,
+        maxDrift: 0.35,
+        anchorFingerprint: null,
+      },
+    });
+
+    // 1. Transient 429 must NOT shift seed; Best-of-N must acquire slots for candidates 2..N
+    const seenSeeds: Array<number | null | undefined> = [];
+    let attemptPhase = 0;
+    const sleepCalls: number[] = [];
+    const stabilizer = createVoiceStabilizer({
+      generate: async (req) => {
+        seenSeeds.push(req.stability?.seed);
+        // Fail both candidates on the first utterance attempt with 429 RPM so processUtterance retries
+        if (attemptPhase < 2) {
+          attemptPhase += 1;
+          throw new GeminiApiError('RPM', {
+            status: 429,
+            retryable: true,
+            quotaKind: 'rpm',
+            retryAfterMs: 5,
+          });
+        }
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000, freqHz: 220 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 10,
+        };
+      },
+    });
+
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      generate: (req, opts) => stabilizer.generateStabilized(req, opts),
+    });
+
+    const job = await manager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: 'シード維持とスロット制御テストです。',
+      minIntervalMs: 100,
+      stabilityCandidates: 2,
+    });
+    const done = await manager.waitForJob(job.id);
+    expect(done?.status).toBe('completed');
+    // After 429 RPM retry, the second attempt MUST still start from initial seed 7777 (no seed drift)
+    expect(seenSeeds[0]).toBe(7777);
+    expect(seenSeeds[2]).toBe(7777);
+    expect(sleepCalls.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Active ZIP stream blocks deleteJob with 409 and releases lock after stream completes
+    const prepared = await manager.prepareDatasetZip(job.id, { formats: ['sbv2'] });
+    const { Writable } = await import('node:stream');
+    const gate: { release: (() => void) | null } = { release: null };
+    let enteredWriteResolve: (() => void) | null = null;
+    const enteredWrite = new Promise<void>((resolve) => {
+      enteredWriteResolve = resolve;
+    });
+    const pausedSink = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _enc, cb) {
+        if (enteredWriteResolve) {
+          const r = enteredWriteResolve;
+          enteredWriteResolve = null;
+          r();
+          gate.release = () => cb();
+        } else {
+          cb();
+        }
+      },
+    });
+
+    const streamPromise = manager.streamDatasetZip(prepared, pausedSink);
+    await enteredWrite;
+
+    await expect(manager.deleteJob(job.id)).rejects.toMatchObject({ status: 409 });
+
+    gate.release?.();
+    await streamPromise;
+    expect(await manager.deleteJob(job.id)).toBe(true);
+  });
+
+  it('normalizes corrupted job.json anchorFingerprint/controls/options and cleans tmp files on initialize', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-normalize-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const jobId = 'ds-1-corrupt';
+    const jobDir = path.join(tmp, 'data', 'datasets', jobId);
+    await fs.mkdir(path.join(jobDir, 'wavs'), { recursive: true });
+    await fs.writeFile(path.join(jobDir, 'job.json.deadbeef.tmp'), 'stale', 'utf8');
+    await fs.writeFile(
+      path.join(jobDir, 'job.json'),
+      JSON.stringify({
+        id: jobId,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        status: 'paused',
+        anchorFingerprint: { version: 1, bandEnergies: 'broken' },
+        preset: {
+          id: 'p1',
+          name: 'Broken',
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceName: 'Kore',
+          temperature: 0.5,
+          useTemperature: true,
+          controls: { pace: 99 },
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          compiledStyle: '',
+        },
+        options: {
+          speakerSlug: '../bad',
+          formats: ['sbv2', 'invalid-fmt'],
+          corpusPreset: 'custom',
+          concurrency: 99,
+          minIntervalMs: -50,
+          sbv2SampleRate: 99999,
+          rvcSampleRate: 99999,
+          maxQualityRetries: 99,
+        },
+        utterances: [{ id: 'U1', subset: 'custom', text: 'テスト', status: 'pending', attempts: 0, flags: [] }],
+      }),
+      'utf8'
+    );
+
+    const manager = new DatasetJobManager(tmp, store);
+    await manager.initialize();
+    const loaded = manager.getJob(jobId);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.anchorFingerprint).toBeNull();
+    expect(loaded?.preset.controls.pace).toBe(2);
+    expect(loaded?.preset.controls.emotions).toEqual(['calm']);
+    expect(loaded?.options.formats).toEqual(['sbv2']);
+    expect(loaded?.options.concurrency).toBe(3);
+    expect(loaded?.options.minIntervalMs).toBe(0);
+    expect(loaded?.options.sbv2SampleRate).toBe(24000);
+    expect(loaded?.options.rvcSampleRate).toBe(24000);
+
+    const files = await fs.readdir(jobDir);
+    expect(files.some((f) => f.endsWith('.tmp'))).toBe(false);
+  });
 });
 
 describe('API integration (/api/datasets)', () => {
