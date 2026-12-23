@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createStarterPresets, DEFAULT_CONTROLS } from '../shared/catalog';
 import { clampSlider } from '../shared/promptCompiler';
+import { cloneStability, sanitizeStability } from '../shared/stability';
 import type { SpeakerSlot, TakeRecord, VoiceControls, VoicePreset } from '../shared/types';
 import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
 
@@ -122,8 +123,17 @@ function buildPresetFromInput(
       typeof input.sampleText === 'string' && input.sampleText.length > 0
         ? input.sampleText
         : DEFAULT_SAMPLE_TEXT,
+    stability: sanitizeStability(input.stability),
     createdAt,
     updatedAt,
+  };
+}
+
+/** Ensures presets saved before stability support still expose full defaults. */
+function normalizeStoredPreset(preset: VoicePreset): VoicePreset {
+  return {
+    ...preset,
+    stability: sanitizeStability((preset as Partial<VoicePreset>).stability),
   };
 }
 
@@ -190,7 +200,9 @@ export class LocalStore {
     await this.ensureInitialized();
     const raw = await fs.readFile(this.presetsPath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as VoicePreset[]) : [];
+    return Array.isArray(parsed)
+      ? (parsed as VoicePreset[]).map((p) => normalizeStoredPreset(p))
+      : [];
   }
 
   private async readTakesUnlocked(): Promise<TakeRecord[]> {
@@ -286,6 +298,10 @@ export class LocalStore {
             : existing.manualStyleOverride,
         sampleText:
           typeof patch.sampleText === 'string' ? patch.sampleText : existing.sampleText,
+        stability:
+          patch.stability !== undefined
+            ? sanitizeStability(patch.stability, existing.stability)
+            : cloneStability(existing.stability),
         createdAt: existing.createdAt,
         updatedAt: new Date().toISOString(),
       };

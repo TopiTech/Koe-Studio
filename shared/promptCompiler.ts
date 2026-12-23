@@ -1,5 +1,6 @@
 import { EMOTION_OPTIONS, ROLE_OPTIONS } from './catalog';
-import type { SpeakerMode, SpeakerSlot, VoiceControls } from './types';
+import { canonicalEmotionIds, canonicalizeText, resolveStabilityRuntime } from './stability';
+import type { SpeakerMode, SpeakerSlot, StabilitySettings, VoiceControls } from './types';
 
 const PACE_MAP: Record<number, string> = {
   [-2]: 'very slow, deliberate pacing with generous pauses',
@@ -56,7 +57,8 @@ export function compileStyleInstruction(
   manualOverride = ''
 ): string {
   if (useManualOverride && typeof manualOverride === 'string' && manualOverride.trim()) {
-    return manualOverride.trim();
+    // Canonicalize whitespace so re-saved/imported overrides stay byte-identical.
+    return canonicalizeText(manualOverride);
   }
 
   const segments: string[] = [];
@@ -67,9 +69,9 @@ export function compileStyleInstruction(
     segments.push(`Role: ${roleOpt.promptEn}`);
   }
 
-  const emotions = Array.isArray(controls?.emotions) ? controls.emotions : [];
+  // Emotion selection order must never change the prompt text (voice drift guard).
+  const emotions = canonicalEmotionIds(controls?.emotions);
   const emotionPrompts = emotions
-    .filter((id): id is string => typeof id === 'string')
     .map((id) => EMOTION_OPTIONS.find((e) => e.id === id)?.promptEn)
     .filter((v): v is string => Boolean(v));
   if (emotionPrompts.length > 0) {
@@ -88,12 +90,12 @@ export function compileStyleInstruction(
     segments.push(`Presence: ${INTIMACY_MAP[intimacy]}`);
   }
 
-  const accent = typeof controls?.accent === 'string' ? controls.accent.trim() : '';
+  const accent = canonicalizeText(controls?.accent);
   if (accent) {
     segments.push(`Accent/Diction: ${accent}`);
   }
 
-  const customStyle = typeof controls?.customStyle === 'string' ? controls.customStyle.trim() : '';
+  const customStyle = canonicalizeText(controls?.customStyle);
   if (customStyle) {
     segments.push(`Direction: ${customStyle}`);
   }
@@ -194,9 +196,17 @@ export interface CompiledGeminiPayload {
   generationConfig: {
     responseModalities: ['AUDIO'];
     temperature?: number;
+    seed?: number;
     speechConfig: Record<string, unknown>;
   };
   compiledStyle: string;
+  /** Resolved anti-variance parameters used for this payload */
+  stability: {
+    applied: boolean;
+    seed: number | null;
+    temperature: number | null;
+    candidates: number;
+  };
 }
 
 /**
@@ -215,12 +225,25 @@ export function buildGeminiTtsPayload(params: {
   useManualStyleOverride: boolean;
   manualStyleOverride: string;
   script: string;
+  stability?: StabilitySettings | null;
 }): CompiledGeminiPayload {
   const compiledStyle = compileStyleInstruction(
     params.controls,
     params.useManualStyleOverride,
     params.manualStyleOverride
   );
+  const runtime = resolveStabilityRuntime({
+    stability: params.stability ?? null,
+    model: params.model,
+    mode: params.mode,
+    voiceName: params.voiceName,
+    speakers: params.speakers,
+    controls: params.controls,
+    useManualStyleOverride: params.useManualStyleOverride,
+    manualStyleOverride: params.manualStyleOverride,
+    temperature: params.temperature,
+    useTemperature: params.useTemperature,
+  });
   const use38 = isGemini38Family(params.model);
   const trimmedScript = params.script.trim();
 
@@ -317,17 +340,24 @@ export function buildGeminiTtsPayload(params: {
     speechConfig,
   };
 
-  if (
-    params.useTemperature &&
-    typeof params.temperature === 'number' &&
-    Number.isFinite(params.temperature)
-  ) {
-    generationConfig.temperature = Math.max(0, Math.min(2, Number(params.temperature.toFixed(2))));
+  if (runtime.temperature !== null) {
+    // Always sent explicitly while stability is enabled: omitting temperature
+    // makes the API fall back to its high-variance default sampling.
+    generationConfig.temperature = runtime.temperature;
+  }
+  if (runtime.seed !== null) {
+    generationConfig.seed = runtime.seed;
   }
 
   return {
     contents,
     generationConfig,
     compiledStyle,
+    stability: {
+      applied: runtime.applied,
+      seed: runtime.seed,
+      temperature: runtime.temperature,
+      candidates: runtime.candidates,
+    },
   };
 }

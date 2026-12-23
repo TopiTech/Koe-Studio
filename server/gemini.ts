@@ -4,7 +4,9 @@ import type {
   CustomVoiceInfo,
   DesignVoiceRequest,
   GenerateTtsRequest,
+  TakeStabilitySummary,
   TtsModelOption,
+  VoiceFingerprint,
 } from '../shared/types';
 import { normalizeGeminiAudioToWav, type NormalizedWav } from './audio';
 
@@ -13,6 +15,15 @@ const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CUSTOM_VOICE_ID_RE = /^voice_[a-zA-Z0-9_-]+$/;
 
 let cachedModels: { expiresAt: number; models: TtsModelOption[] } | null = null;
+/** Models that rejected generationConfig.seed (400) — seed is omitted for them. */
+const seedUnsupportedModels = new Set<string>();
+
+function isSeedRejection(json: unknown): boolean {
+  if (!json || typeof json !== 'object') return false;
+  const err = (json as { error?: { message?: string } }).error;
+  const message = typeof err?.message === 'string' ? err.message : '';
+  return /seed/i.test(message) && /unknown|invalid|not supported|unrecognized|unexpected/i.test(message);
+}
 
 function getApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -100,6 +111,10 @@ export interface TtsGenerationResult {
   wav: NormalizedWav;
   compiledStyle: string;
   latencyMs: number;
+  /** Acoustic fingerprint of the returned audio (set by the stabilizer) */
+  fingerprint?: VoiceFingerprint | null;
+  /** Anti-variance report (set by the stabilizer) */
+  stability?: TakeStabilitySummary | null;
 }
 
 export class GeminiApiError extends Error {
@@ -258,6 +273,7 @@ export async function generateGeminiTts(
     useManualStyleOverride: req.useManualStyleOverride,
     manualStyleOverride: req.manualStyleOverride,
     script: req.script,
+    stability: req.stability ?? null,
   });
 
   const startedAt = Date.now();
@@ -267,8 +283,7 @@ export async function generateGeminiTts(
     ? AbortSignal.any([options.signal, timeoutController.signal])
     : timeoutController.signal;
 
-  let response: Response;
-  let json: {
+  type GenerateJson = {
     error?: { code?: number; message?: string; status?: string };
     candidates?: Array<{
       finishReason?: string;
@@ -280,48 +295,82 @@ export async function generateGeminiTts(
       };
     }>;
   };
+
+  const generationConfig: Record<string, unknown> = { ...payload.generationConfig };
+  if (seedUnsupportedModels.has(req.model)) {
+    delete generationConfig.seed;
+  }
+
+  let response: Response | null = null;
+  let json: GenerateJson = {};
   let latencyMs = 0;
 
   try {
-    response = await fetch(
-      `${GEMINI_API_BASE}/models/${encodeURIComponent(req.model)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          contents: payload.contents,
-          generationConfig: payload.generationConfig,
-        }),
-        signal: combinedSignal,
+    // Two attempts max: the second one only runs when the API rejects `seed`.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await fetch(
+          `${GEMINI_API_BASE}/models/${encodeURIComponent(req.model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              contents: payload.contents,
+              generationConfig,
+            }),
+            signal: combinedSignal,
+          }
+        );
+        latencyMs = Date.now() - startedAt;
+        json = (await response.json().catch(() => ({}))) as GenerateJson;
+      } catch (err) {
+        if (options?.signal?.aborted) {
+          const abortErr = new Error('処理が中断されました。');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        if (isAbortError(err)) {
+          throw new GeminiApiError(
+            'Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。',
+            { status: 408, retryable: true }
+          );
+        }
+        throw new GeminiApiError(
+          `Gemini API への接続に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+          { status: 0, retryable: true }
+        );
       }
-    );
-    latencyMs = Date.now() - startedAt;
-    json = (await response.json().catch(() => ({}))) as typeof json;
-  } catch (err) {
-    if (options?.signal?.aborted) {
-      const abortErr = new Error('処理が中断されました。');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+
+      if (response.ok) break;
+
+      // Graceful fallback: if this model does not support generationConfig.seed,
+      // omit it and retry once (temperature pinning still applies).
+      if (
+        attempt === 0 &&
+        response.status === 400 &&
+        'seed' in generationConfig &&
+        isSeedRejection(json)
+      ) {
+        seedUnsupportedModels.add(req.model);
+        delete generationConfig.seed;
+        response = null;
+        continue;
+      }
+
+      throw parseGeminiErrorResponse(response.status, response.headers.get('retry-after'), json);
     }
-    if (isAbortError(err)) {
-      throw new GeminiApiError(
-        'Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。',
-        { status: 408, retryable: true }
-      );
-    }
-    throw new GeminiApiError(
-      `Gemini API への接続に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
-      { status: 0, retryable: true }
-    );
   } finally {
     clearTimeout(timer);
   }
 
-  if (!response.ok) {
-    throw parseGeminiErrorResponse(response.status, response.headers.get('retry-after'), json);
+  if (!response || !response.ok) {
+    throw new GeminiApiError('Gemini TTS API リクエストに失敗しました。', {
+      status: 502,
+      retryable: true,
+    });
   }
 
   const parts = json.candidates?.[0]?.content?.parts || [];

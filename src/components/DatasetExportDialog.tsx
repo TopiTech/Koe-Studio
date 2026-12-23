@@ -11,6 +11,7 @@ import {
   isValidDatasetFormatId,
   sanitizeSpeakerSlug,
 } from '../../shared/datasetFormats';
+import { MAX_STABILITY_CANDIDATES } from '../../shared/stability';
 import type {
   CorpusPresetId,
   CreateDatasetJobRequest,
@@ -69,6 +70,7 @@ export function DatasetExportDialog({
   const [temperatureOverride, setTemperatureOverride] = useState(0.35);
   const [concurrency, setConcurrency] = useState(1);
   const [minIntervalMs, setMinIntervalMs] = useState(1500);
+  const [stabilityCandidates, setStabilityCandidates] = useState(1);
   const [sbv2SampleRate, setSbv2SampleRate] = useState<24000 | 44100>(24000);
   const [rvcSampleRate, setRvcSampleRate] = useState<24000 | 40000 | 48000>(24000);
   const [submitting, setSubmitting] = useState(false);
@@ -196,6 +198,7 @@ export function DatasetExportDialog({
         minIntervalMs,
         sbv2SampleRate,
         rvcSampleRate,
+        stabilityCandidates,
       });
       onClose();
     } catch (err) {
@@ -461,6 +464,24 @@ export function DatasetExportDialog({
                     />
                   </div>
 
+                  <div>
+                    <label className="field-label" htmlFor="dataset-stability-candidates">
+                      声質安定化の候補数（1発話あたりの生成回数）
+                    </label>
+                    <select
+                      id="dataset-stability-candidates"
+                      className="text-input"
+                      value={stabilityCandidates}
+                      onChange={(e) => setStabilityCandidates(Number(e.target.value))}
+                    >
+                      {Array.from({ length: MAX_STABILITY_CANDIDATES }, (_, i) => i + 1).map((n) => (
+                        <option key={n} value={n}>
+                          {n}本（API {n}倍）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <div className="sample-rate-grid">
                     <div>
                       <label className="field-label" htmlFor="dataset-sbv2-rate">
@@ -510,7 +531,8 @@ export function DatasetExportDialog({
 
           <div className="estimate-bar">
             <span>
-              発話数 / API回数: <strong className="mono">{effectiveEntries.length}</strong> 件
+              発話数: <strong className="mono">{effectiveEntries.length}</strong> 件 / API回数:{' '}
+              <strong className="mono">{effectiveEntries.length * stabilityCandidates}</strong> 回
             </span>
             <span>
               所要時間目安: <strong className="mono">約 {estimatedMinutes} 分</strong>

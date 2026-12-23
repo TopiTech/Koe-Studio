@@ -24,6 +24,62 @@ export interface SpeakerSlot {
   styleNote: string;
 }
 
+/**
+ * Acoustic fingerprint of a rendered take, used to measure voice-timbre drift
+ * between takes of the same preset. All values are derived deterministically
+ * from the post-processed PCM.
+ */
+export interface VoiceFingerprint {
+  version: 1;
+  durationSec: number;
+  rmsDb: number;
+  peakDb: number;
+  /** Spectral centroid (Hz) over the active (non-silent) region */
+  spectralCentroidHz: number;
+  /** Zero-crossing rate (0..1) over the active region */
+  zcr: number;
+  /** Median fundamental frequency (Hz), 0 when unvoiced */
+  pitchMedianHz: number;
+  /** Inter-quartile range of pitch in semitones (pitch stability) */
+  pitchIqrSemitones: number;
+  /** 12 log-spaced band power ratios summing to 1 (timbre envelope) */
+  bandEnergies: number[];
+}
+
+/** Per-preset voice-consistency (anti-variance) configuration. */
+export interface StabilitySettings {
+  /** Master switch. When off the legacy payload is sent unchanged. */
+  enabled: boolean;
+  /** Fixed generation seed. null = derived deterministically from preset identity. */
+  seed: number | null;
+  /** Number of candidates to render and select from (best-of-N, 1..4). */
+  candidates: number;
+  /** Upper bound applied to the requested temperature while enabled (0..2). */
+  temperatureCap: number;
+  /** Trim silence, remove DC offset, and unify RMS loudness of every take. */
+  loudnessNormalize: boolean;
+  /** Compare candidates against the voice anchor / group centre and flag drift. */
+  driftGuard: boolean;
+  /** Maximum acceptable fingerprint distance before a drift warning is raised. */
+  maxDrift: number;
+  /** Reference fingerprint pinned from an approved take (optional). */
+  anchorFingerprint: VoiceFingerprint | null;
+}
+
+export interface TakeStabilitySummary {
+  applied: boolean;
+  seed: number | null;
+  temperature: number | null;
+  candidatesRequested: number;
+  candidatesSucceeded: number;
+  chosenIndex: number;
+  anchorUsed: boolean;
+  driftDistance: number | null;
+  driftWarning: boolean;
+  loudnessNormalized: boolean;
+  cacheHit: boolean;
+}
+
 export interface VoicePreset {
   id: string;
   name: string;
@@ -40,6 +96,7 @@ export interface VoicePreset {
   useManualStyleOverride: boolean;
   manualStyleOverride: string;
   sampleText: string;
+  stability: StabilitySettings;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,6 +116,13 @@ export interface TakeRecord {
   byteLength: number;
   durationSec: number;
   latencyMs: number;
+  /** Acoustic fingerprint of the saved WAV (absent for legacy takes) */
+  fingerprint?: VoiceFingerprint | null;
+  /** Resolved generation seed actually sent (null when stability was off) */
+  seed?: number | null;
+  /** Temperature actually sent (null when stability was off) */
+  effectiveTemperature?: number | null;
+  stability?: TakeStabilitySummary | null;
 }
 
 export interface TtsModelOption {
@@ -109,6 +173,8 @@ export interface GenerateTtsRequest {
   manualStyleOverride: string;
   script: string;
   saveToHistory?: boolean;
+  /** Anti-variance configuration (from the preset). Omitted = legacy behaviour. */
+  stability?: StabilitySettings | null;
 }
 
 export interface ApiHealthResponse {
@@ -160,6 +226,10 @@ export interface DatasetUtterance {
   flags: QualityFlag[];
   error?: string;
   latencyMs?: number;
+  /** Distance from the job voice anchor for this utterance (when computed) */
+  driftDistance?: number;
+  /** True when the utterance drifted beyond the preset's maxDrift threshold */
+  driftWarning?: boolean;
   updatedAt?: string;
 }
 
@@ -175,6 +245,7 @@ export interface DatasetPresetSnapshot {
   useManualStyleOverride: boolean;
   manualStyleOverride: string;
   compiledStyle: string;
+  stability?: StabilitySettings;
 }
 
 export interface DatasetJobOptions {
@@ -188,6 +259,8 @@ export interface DatasetJobOptions {
   sbv2SampleRate: 24000 | 44100;
   rvcSampleRate: 24000 | 40000 | 48000;
   maxQualityRetries: number;
+  /** Overrides the preset's stability candidate count when set. */
+  stabilityCandidates?: number | null;
 }
 
 export interface DatasetJobStats {
@@ -218,6 +291,8 @@ export interface DatasetJobSummary {
 
 export interface DatasetJobDetail extends DatasetJobSummary {
   utterances: DatasetUtterance[];
+  /** Voice anchor captured from the first successful utterance (job-local). */
+  anchorFingerprint?: VoiceFingerprint | null;
 }
 
 export interface CreateDatasetJobRequest {
@@ -232,4 +307,5 @@ export interface CreateDatasetJobRequest {
   minIntervalMs?: number;
   sbv2SampleRate?: 24000 | 44100;
   rvcSampleRate?: 24000 | 40000 | 48000;
+  stabilityCandidates?: number | null;
 }

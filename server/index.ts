@@ -5,10 +5,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isValidDatasetFormatId } from '../shared/datasetFormats';
+import { sanitizeStability } from '../shared/stability';
 import type {
   DatasetFormatId,
   DesignVoiceRequest,
   GenerateTtsRequest,
+  StabilitySettings,
 } from '../shared/types';
 import { detectFfmpeg } from './audio';
 import {
@@ -21,12 +23,12 @@ import {
   createDesignedVoice,
   deleteCustomVoice,
   GeminiApiError,
-  generateGeminiTts,
   hasConfiguredApiKey,
   listAvailableTtsModels,
   listCustomVoices,
 } from './gemini';
 import { LocalStore } from './store';
+import { generateStabilizedTts } from './ttsService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,6 +158,7 @@ function toGenerateTtsRequest(body: Record<string, unknown>): GenerateTtsRequest
       typeof body.manualStyleOverride === 'string' ? body.manualStyleOverride : '',
     script: body.script,
     saveToHistory: body.saveToHistory === false ? false : true,
+    stability: isPlainObject(body.stability) ? sanitizeStability(body.stability) : null,
   };
 }
 
@@ -346,7 +349,21 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const normalizedReq = parsed;
       const safeSpeakers = normalizedReq.speakers;
 
-      const result = await generateGeminiTts(normalizedReq);
+      // Older clients may omit stability: fall back to the saved preset's config
+      // so preset-driven generation is always stabilized.
+      if (!normalizedReq.stability && typeof normalizedReq.presetId === 'string' && normalizedReq.presetId) {
+        try {
+          const presets = await store.listPresets();
+          const preset = presets.find((p) => p.id === normalizedReq.presetId);
+          if (preset?.stability) {
+            normalizedReq.stability = preset.stability as StabilitySettings;
+          }
+        } catch {
+          // Preset lookup is best-effort; generation continues unstabilized.
+        }
+      }
+
+      const result = await generateStabilizedTts(normalizedReq);
 
       const voiceSummary =
         normalizedReq.mode === 'multi' && safeSpeakers.length >= 2
@@ -362,6 +379,8 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
             latencyMs: result.latencyMs,
             byteLength: result.wav.buffer.length,
             compiledStyle: result.compiledStyle,
+            fingerprint: result.fingerprint ?? null,
+            stability: result.stability ?? null,
           },
         });
         return;
@@ -382,6 +401,12 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
           compiledStyle: result.compiledStyle,
           durationSec: result.wav.durationSec,
           latencyMs: result.latencyMs,
+          fingerprint: result.fingerprint ?? null,
+          seed: result.stability?.seed ?? null,
+          effectiveTemperature: result.stability?.applied
+            ? result.stability.temperature
+            : null,
+          stability: result.stability ?? null,
         },
         result.wav.buffer
       );

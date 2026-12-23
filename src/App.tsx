@@ -9,7 +9,10 @@ import {
   Play,
   RotateCcw,
   Save,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  Target,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -22,11 +25,19 @@ import {
   VOCAL_CUES,
 } from '../shared/catalog';
 import { buildGeminiTtsPayload, clampSlider, compileStyleInstruction } from '../shared/promptCompiler';
+import {
+  cloneStability,
+  DEFAULT_STABILITY,
+  MAX_STABILITY_CANDIDATES,
+  MAX_STABILITY_SEED,
+  resolveStabilityRuntime,
+} from '../shared/stability';
 import type {
   CreateDatasetJobRequest,
   CustomVoiceInfo,
   DatasetJobSummary,
   SpeakerMode,
+  StabilitySettings,
   TakeRecord,
   TtsModelOption,
   VoiceControls,
@@ -72,6 +83,7 @@ function createBlankDraft(defaultModel: string): Omit<VoicePreset, 'id' | 'creat
     useManualStyleOverride: false,
     manualStyleOverride: '',
     sampleText: 'こんにちは。これは声プリセットのテスト音声です。',
+    stability: cloneStability(DEFAULT_STABILITY),
   };
 }
 
@@ -91,6 +103,7 @@ function toDraft(preset: VoicePreset): Omit<VoicePreset, 'id' | 'createdAt' | 'u
     useManualStyleOverride: preset.useManualStyleOverride,
     manualStyleOverride: preset.manualStyleOverride,
     sampleText: preset.sampleText,
+    stability: cloneStability(preset.stability),
   };
 }
 
@@ -292,6 +305,7 @@ export function App() {
       useManualStyleOverride: draft.useManualStyleOverride,
       manualStyleOverride: draft.manualStyleOverride,
       script: draft.sampleText || '(テキスト未入力)',
+      stability: draft.stability,
     });
     return JSON.stringify(
       { contents: built.contents, generationConfig: built.generationConfig },
@@ -299,6 +313,27 @@ export function App() {
       2
     );
   }, [draft]);
+
+  const stabilityPreview = useMemo(
+    () =>
+      resolveStabilityRuntime({
+        stability: draft.stability,
+        model: draft.model,
+        mode: draft.mode,
+        voiceName: draft.voiceName,
+        speakers: draft.speakers,
+        controls: draft.controls,
+        useManualStyleOverride: draft.useManualStyleOverride,
+        manualStyleOverride: draft.manualStyleOverride,
+        temperature: draft.temperature,
+        useTemperature: draft.useTemperature,
+      }),
+    [draft]
+  );
+
+  const updateStability = (patch: Partial<StabilitySettings>) => {
+    setDraft((prev) => ({ ...prev, stability: { ...prev.stability, ...patch } }));
+  };
 
   const updateControls = (patch: Partial<VoiceControls>) => {
     setDraft((prev) => ({
@@ -437,6 +472,49 @@ export function App() {
     }
   };
 
+  const handleSetAnchor = async (take: TakeRecord) => {
+    if (!activePreset || !take.fingerprint) return;
+    try {
+      const nextStability: StabilitySettings = {
+        ...cloneStability(activePreset.stability),
+        anchorFingerprint: take.fingerprint,
+        driftGuard: true,
+      };
+      const updated = await api.updatePreset(activePreset.id, { stability: nextStability });
+      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setDraft((prev) => ({
+        ...prev,
+        stability: {
+          ...prev.stability,
+          anchorFingerprint: updated.stability?.anchorFingerprint ?? take.fingerprint ?? null,
+          driftGuard: true,
+        },
+      }));
+      showToast('このテイクの声質を基準（アンカー）に固定しました');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'アンカーの保存に失敗しました');
+    }
+  };
+
+  const handleClearAnchor = async () => {
+    if (!activePreset) return;
+    try {
+      const nextStability: StabilitySettings = {
+        ...cloneStability(activePreset.stability),
+        anchorFingerprint: null,
+      };
+      const updated = await api.updatePreset(activePreset.id, { stability: nextStability });
+      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setDraft((prev) => ({
+        ...prev,
+        stability: { ...prev.stability, anchorFingerprint: null },
+      }));
+      showToast('声紋アンカーを解除しました');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'アンカーの解除に失敗しました');
+    }
+  };
+
   const handleExportPresets = () => {
     const blob = new Blob([JSON.stringify(presets, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -501,13 +579,17 @@ export function App() {
         manualStyleOverride: draft.manualStyleOverride,
         script: draft.sampleText,
         saveToHistory: true,
+        stability: draft.stability,
       });
       const take = res.take;
       if (take) {
         setTakes((prev) => [take, ...prev].slice(0, 50));
         setActiveTake(take);
         setAutoPlayKey((k) => k + 1);
-        showToast(`音声を生成しました (${take.durationSec.toFixed(1)}秒)`);
+        const driftNote = take.stability?.driftWarning
+          ? ' ⚠ 声質のドリフトを検知'
+          : '';
+        showToast(`音声を生成しました (${take.durationSec.toFixed(1)}秒)${driftNote}`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '音声生成に失敗しました');
@@ -1228,6 +1310,226 @@ export function App() {
                 )}
               </div>
             </div>
+
+            {/* Voice consistency guard */}
+            <div className="section-block">
+              <div className="section-head">
+                <h3 className="section-title">声質安定化（ブレ抑制）</h3>
+                <label className="inline-check temperature-toggle" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.stability.enabled}
+                    onChange={(e) => updateStability({ enabled: e.target.checked })}
+                  />
+                  有効
+                </label>
+              </div>
+
+              <div className="section-hint" style={{ marginBottom: 10 }}>
+                シード固定・Temperature上限・ラウドネス統一・候補選抜・声紋アンカーで、同じプリセットから常に同じ声質を再現します。
+              </div>
+
+              <div
+                style={{
+                  opacity: draft.stability.enabled ? 1 : 0.45,
+                  pointerEvents: draft.stability.enabled ? 'auto' : 'none',
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+                  <span className="badge badge-accent mono">
+                    実効 T={stabilityPreview.temperature === null ? 'なし' : stabilityPreview.temperature.toFixed(2)}
+                  </span>
+                  <span className="badge mono">seed {stabilityPreview.seed ?? '—'}</span>
+                  <span className="badge mono">候補 {stabilityPreview.candidates}本</span>
+                  {draft.stability.anchorFingerprint ? (
+                    <span className="badge badge-accent">
+                      <ShieldCheck size={11} /> アンカー固定済み
+                    </span>
+                  ) : (
+                    <span className="badge">アンカー未設定</span>
+                  )}
+                </div>
+
+                <div className="field-grid-2">
+                  <div>
+                    <label className="field-label" htmlFor="stability-candidates">
+                      候補数（ベスト・オブ・N）
+                    </label>
+                    <select
+                      id="stability-candidates"
+                      className="text-input"
+                      value={draft.stability.candidates}
+                      onChange={(e) => updateStability({ candidates: Number(e.target.value) })}
+                    >
+                      {Array.from({ length: MAX_STABILITY_CANDIDATES }, (_, i) => i + 1).map((n) => (
+                        <option key={n} value={n}>
+                          {n}本{n === 1 ? '（単発・最速）' : n === 3 ? '（推奨・中央値選抜）' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="stability-seed">
+                      固定シード（空欄でプリセットから自動導出）
+                    </label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        id="stability-seed"
+                        type="number"
+                        min={0}
+                        max={MAX_STABILITY_SEED}
+                        step={1}
+                        className="text-input mono"
+                        placeholder={`自動: ${stabilityPreview.seed ?? ''}`}
+                        value={draft.stability.seed === null ? '' : String(draft.stability.seed)}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (raw === '') {
+                            updateStability({ seed: null });
+                            return;
+                          }
+                          const parsed = Math.floor(Number(raw));
+                          if (Number.isFinite(parsed)) {
+                            updateStability({
+                              seed: Math.max(0, Math.min(MAX_STABILITY_SEED, parsed)),
+                            });
+                          }
+                        }}
+                      />
+                      {draft.stability.seed !== null && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => updateStability({ seed: null })}
+                          title="自動導出に戻す"
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="fader-row" style={{ marginTop: 12 }}>
+                  <div className="fader-top">
+                    <span className="section-hint">
+                      Temperature 上限（0.00 で完全固定＝最も安定）
+                    </span>
+                    <span className="fader-readout mono">
+                      {draft.stability.temperatureCap.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="fader-track-wrap">
+                    <span className="fader-end mono">0.00</span>
+                    <input
+                      type="range"
+                      className="studio-range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={draft.stability.temperatureCap}
+                      onChange={(e) =>
+                        updateStability({ temperatureCap: Number(e.target.value) })
+                      }
+                    />
+                    <span className="fader-end right mono">1.00</span>
+                  </div>
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => updateStability({ temperatureCap: 0 })}
+                      disabled={draft.stability.temperatureCap === 0}
+                    >
+                      0.00 に固定（完全決定論）
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <label className="manual-style-toggle">
+                    <input
+                      type="checkbox"
+                      checked={draft.stability.loudnessNormalize}
+                      onChange={(e) =>
+                        updateStability({ loudnessNormalize: e.target.checked })
+                      }
+                    />
+                    ラウドネス・無音トリムを統一する（推奨）
+                  </label>
+                  <label className="manual-style-toggle">
+                    <input
+                      type="checkbox"
+                      checked={draft.stability.driftGuard}
+                      onChange={(e) => updateStability({ driftGuard: e.target.checked })}
+                    />
+                    声紋ドリフトガード（アンカー / 候補中央値で逸脱を検知）
+                  </label>
+                </div>
+
+                <div className="fader-row" style={{ marginTop: 8, opacity: draft.stability.driftGuard ? 1 : 0.45 }}>
+                  <div className="fader-top">
+                    <span className="section-hint">
+                      許容ドリフトしきい値（小さいほど厳格）
+                    </span>
+                    <span className="fader-readout mono">
+                      {draft.stability.maxDrift.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="fader-track-wrap">
+                    <span className="fader-end mono">0.10</span>
+                    <input
+                      type="range"
+                      className="studio-range"
+                      min={0.1}
+                      max={0.6}
+                      step={0.01}
+                      disabled={!draft.stability.driftGuard}
+                      value={draft.stability.maxDrift}
+                      onChange={(e) => updateStability({ maxDrift: Number(e.target.value) })}
+                    />
+                    <span className="fader-end right mono">0.60</span>
+                  </div>
+                </div>
+
+                {draft.stability.anchorFingerprint && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span className="section-hint mono">
+                      基準声紋: 重心{' '}
+                      {Math.round(draft.stability.anchorFingerprint.spectralCentroidHz)}Hz /
+                      {' '}ピッチ{' '}
+                      {Math.round(draft.stability.anchorFingerprint.pitchMedianHz)}Hz
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={handleClearAnchor}
+                    >
+                      解除
+                    </button>
+                  </div>
+                )}
+
+                <div className="section-hint" style={{ marginTop: 10 }}>
+                  候補数×生成回数分のAPIリクエストを消費します。Temperature 0.00 のときは完全貪欲サンプリングのため自動的に1本になります。
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1396,6 +1698,34 @@ export function App() {
                             {take.temperature !== null && (
                               <span className="mono">T={take.temperature.toFixed(2)}</span>
                             )}
+                            {take.effectiveTemperature !== null &&
+                              take.effectiveTemperature !== undefined &&
+                              take.effectiveTemperature !== take.temperature && (
+                                <span className="mono">実効T={take.effectiveTemperature.toFixed(2)}</span>
+                              )}
+                            {take.stability?.applied && (
+                              <span className="badge badge-accent" title="声質安定化モードで生成">
+                                <ShieldCheck size={11} /> 安定化
+                              </span>
+                            )}
+                            {typeof take.seed === 'number' && (
+                              <span className="mono">seed {take.seed}</span>
+                            )}
+                            {take.stability && take.stability.candidatesRequested > 1 && (
+                              <span className="mono">
+                                候補{take.stability.candidatesSucceeded}/{take.stability.candidatesRequested}
+                              </span>
+                            )}
+                            {take.stability?.cacheHit && <span className="mono">再現キャッシュ</span>}
+                            {take.stability?.driftWarning && (
+                              <span
+                                className="badge badge-warn"
+                                title="基準声紋からの逸脱がしきい値を超えました"
+                              >
+                                <ShieldAlert size={11} /> ドリフト{' '}
+                                {take.stability.driftDistance?.toFixed(3) ?? ''}
+                              </span>
+                            )}
                             <span className="mono">{(take.latencyMs / 1000).toFixed(1)}s生成</span>
                           </div>
                         </div>
@@ -1420,6 +1750,16 @@ export function App() {
                           >
                             <Download size={13} />
                           </a>
+                          {take.fingerprint && activePreset && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon"
+                              title="このテイクの声質を基準（アンカー）に固定"
+                              onClick={() => handleSetAnchor(take)}
+                            >
+                              <Target size={13} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-ghost btn-icon"

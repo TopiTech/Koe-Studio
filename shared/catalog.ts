@@ -1,3 +1,4 @@
+import { DEFAULT_STABILITY } from './stability';
 import type { PrebuiltVoiceInfo, TtsModelOption, VoiceControls, VoicePreset } from './types';
 
 export const DEFAULT_TTS_MODELS: TtsModelOption[] = [
@@ -169,6 +170,7 @@ export function createStarterPresets(): VoicePreset[] {
       useManualStyleOverride: false,
       manualStyleOverride: '',
       sampleText: 'おはようございます。時刻は午前7時になりました。最新のニュースと今日の天気をお伝えします。',
+      stability: { ...DEFAULT_STABILITY },
       createdAt: now,
       updatedAt: now,
     },
@@ -201,6 +203,7 @@ export function createStarterPresets(): VoicePreset[] {
       useManualStyleOverride: false,
       manualStyleOverride: '',
       sampleText: 'こんばんは。<short pause> 今日も一日、本当におつかれさまでした。少しだけ、肩の力を抜いて聴いてくださいね。',
+      stability: { ...DEFAULT_STABILITY },
       createdAt: now,
       updatedAt: now,
     },
@@ -233,6 +236,7 @@ export function createStarterPresets(): VoicePreset[] {
       useManualStyleOverride: false,
       manualStyleOverride: '',
       sampleText: 'ついに開幕！<short pause> 今年のメインステージ、見逃せない瞬間が今ここから始まります！',
+      stability: { ...DEFAULT_STABILITY },
       createdAt: now,
       updatedAt: now,
     },
@@ -265,6 +269,7 @@ export function createStarterPresets(): VoicePreset[] {
       useManualStyleOverride: false,
       manualStyleOverride: '',
       sampleText: '窓の外では、細い雨が街灯の光を静かに揺らしていた。<short pause> 彼女は熱い紅茶をひと口含み、古い手帳を開いた。',
+      stability: { ...DEFAULT_STABILITY },
       createdAt: now,
       updatedAt: now,
     },
@@ -297,6 +302,7 @@ export function createStarterPresets(): VoicePreset[] {
       useManualStyleOverride: false,
       manualStyleOverride: '',
       sampleText: 'ミナ: こんにちは！声研究ポッドキャストの時間です。今日はAIの声づくりについて話していきます。\nケンジ: よろしくおねがいします！声の印象って、テンポや息遣いひとつでガラッと変わりますよね。\nミナ: そうなんです。同じテキストでも演出次第で別人のように聞こえるのが面白いですよね。',
+      stability: { ...DEFAULT_STABILITY },
       createdAt: now,
       updatedAt: now,
     },

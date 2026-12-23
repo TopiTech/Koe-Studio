@@ -8,6 +8,8 @@ import type {
   DesignVoiceRequest,
   GenerateTtsRequest,
   TakeRecord,
+  TakeStabilitySummary,
+  VoiceFingerprint,
   VoicePreset,
 } from '../shared/types';
 
@@ -169,6 +171,8 @@ export const api = {
       latencyMs: number;
       byteLength: number;
       compiledStyle: string;
+      fingerprint?: VoiceFingerprint | null;
+      stability?: TakeStabilitySummary | null;
     };
   }> {
     return requestJson(

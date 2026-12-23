@@ -484,3 +484,179 @@ export async function resampleWavWithFfmpeg(
   const extracted = extractPcmFromWav(rawOut);
   return wrapPcmAsWav(extracted.pcm, targetSampleRate, 1, 16).buffer;
 }
+
+export interface VoiceConsistencyOptions {
+  /** Target RMS loudness in dBFS applied to every take (default -20) */
+  targetRmsDb?: number;
+  /** Peak ceiling in dBFS (default -1) */
+  peakCeilingDb?: number;
+  /** Trim leading/trailing silence before normalizing (default true) */
+  trimSilence?: boolean;
+  /** Frame RMS threshold treated as silence in dBFS (default -45) */
+  silenceThresholdDb?: number;
+  /** Silence padding kept around the active region in ms (default 60) */
+  paddingMs?: number;
+  /** Linear fade applied at both ends in ms to avoid clicks (default 6) */
+  fadeMs?: number;
+}
+
+export interface VoiceConsistencyResult {
+  wav: NormalizedWav;
+  /** Post-mastering RMS in dBFS */
+  rmsDb: number;
+  /** Post-mastering peak in dBFS */
+  peakDb: number;
+  /** Linear gain applied in dB (0 when no gain was needed) */
+  gainDb: number;
+  /** DC offset removed from the trimmed region */
+  dcOffset: number;
+  /** Seconds removed from the head / tail */
+  trimmedLeadingSec: number;
+  trimmedTrailingSec: number;
+  /** True when mastering actually rewrote the samples */
+  applied: boolean;
+}
+
+/**
+ * Mastering stage that removes the take-to-take variance that is NOT part of
+ * the voice itself:
+ *  - trims leading/trailing silence to a fixed padding,
+ *  - removes DC offset (low-frequency rumble shifts the perceived timbre),
+ *  - unifies RMS loudness across every take while respecting a peak ceiling,
+ *  - applies short fades so trimmed edges never click.
+ *
+ * The same input always produces byte-identical output.
+ */
+export function masterVoiceConsistency(
+  wavBuffer: Buffer,
+  options: VoiceConsistencyOptions = {}
+): VoiceConsistencyResult {
+  const targetRmsDb = options.targetRmsDb ?? -20;
+  const peakCeilingDb = options.peakCeilingDb ?? -1;
+  const trimSilence = options.trimSilence ?? true;
+  const silenceThresholdDb = options.silenceThresholdDb ?? -45;
+  const paddingMs = options.paddingMs ?? 60;
+  const fadeMs = options.fadeMs ?? 6;
+
+  const { pcm, sampleRate, channels, bitDepth } = extractPcmFromWav(wavBuffer);
+  const inspected = inspectWavBuffer(wavBuffer);
+
+  const skipped: VoiceConsistencyResult = {
+    wav: inspected,
+    rmsDb: -96,
+    peakDb: -96,
+    gainDb: 0,
+    dcOffset: 0,
+    trimmedLeadingSec: 0,
+    trimmedTrailingSec: 0,
+    applied: false,
+  };
+
+  if (bitDepth !== 16 || channels < 1) {
+    return skipped;
+  }
+
+  const frameCount = Math.floor(pcm.length / 2 / channels);
+  if (frameCount === 0) {
+    return skipped;
+  }
+
+  // Downmix to mono float samples
+  const mono = new Float64Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) {
+      sum += pcm.readInt16LE((i * channels + c) * 2) / 32768;
+    }
+    mono[i] = sum / channels;
+  }
+
+  // 1. Trim silence with 10ms frames
+  let start = 0;
+  let end = frameCount;
+  if (trimSilence) {
+    const windowSamples = Math.max(1, Math.round(sampleRate * 0.01));
+    const threshold = 10 ** (silenceThresholdDb / 20);
+    const padding = Math.round((sampleRate * paddingMs) / 1000);
+    let firstActive = -1;
+    let lastActive = -1;
+    for (let startIdx = 0; startIdx < frameCount; startIdx += windowSamples) {
+      const stopIdx = Math.min(frameCount, startIdx + windowSamples);
+      let sumSq = 0;
+      for (let i = startIdx; i < stopIdx; i++) sumSq += mono[i] * mono[i];
+      const rms = Math.sqrt(sumSq / (stopIdx - startIdx));
+      if (rms > threshold) {
+        if (firstActive === -1) firstActive = startIdx;
+        lastActive = stopIdx;
+      }
+    }
+    if (firstActive !== -1) {
+      start = Math.max(0, firstActive - padding);
+      end = Math.min(frameCount, lastActive + padding);
+    }
+  }
+
+  const outSamples = Math.max(1, end - start);
+
+  // 2. DC offset removal over the kept region
+  let mean = 0;
+  for (let i = 0; i < outSamples; i++) mean += mono[start + i];
+  mean /= outSamples;
+
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < outSamples; i++) {
+    const v = mono[start + i] - mean;
+    mono[i] = v;
+    sumSq += v * v;
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+  }
+  const rms = Math.sqrt(sumSq / outSamples);
+
+  // 3. Unified loudness gain, bounded by the peak ceiling
+  const targetRms = 10 ** (targetRmsDb / 20);
+  const ceiling = 10 ** (peakCeilingDb / 20);
+  let gain = 1;
+  if (rms > 1e-5 && peak > 1e-5) {
+    const rmsGain = targetRms / rms;
+    const ceilingGain = ceiling / peak;
+    gain = Math.min(rmsGain, ceilingGain);
+    if (!Number.isFinite(gain) || gain <= 0) gain = 1;
+  }
+  const gainDb = gain === 1 ? 0 : Number((20 * Math.log10(gain)).toFixed(2));
+
+  // 4. Apply gain + fades and quantize
+  const outPcm = Buffer.alloc(outSamples * 2);
+  const fadeSamples = Math.min(
+    Math.floor(outSamples / 2),
+    Math.max(0, Math.round((sampleRate * fadeMs) / 1000))
+  );
+  let outSumSq = 0;
+  let outPeak = 0;
+  for (let i = 0; i < outSamples; i++) {
+    let v = mono[i] * gain;
+    if (fadeSamples > 0) {
+      if (i < fadeSamples) v *= i / fadeSamples;
+      else if (i >= outSamples - fadeSamples) v *= (outSamples - 1 - i) / fadeSamples;
+    }
+    outSumSq += v * v;
+    const abs = Math.abs(v);
+    if (abs > outPeak) outPeak = abs;
+    const clamped = Math.max(-1, Math.min(1, v));
+    outPcm.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(clamped * 32767))), i * 2);
+  }
+
+  const wav = wrapPcmAsWav(outPcm, sampleRate, 1, 16);
+
+  return {
+    wav,
+    rmsDb: linearToDb(Math.sqrt(outSumSq / outSamples)),
+    peakDb: linearToDb(outPeak),
+    gainDb,
+    dcOffset: Number(mean.toFixed(6)),
+    trimmedLeadingSec: Number((start / sampleRate).toFixed(4)),
+    trimmedTrailingSec: Number(((frameCount - end) / sampleRate).toFixed(4)),
+    applied: true,
+  };
+}

@@ -17,6 +17,12 @@ import {
   sanitizeSpeakerSlug,
 } from '../shared/datasetFormats';
 import { compileStyleInstruction } from '../shared/promptCompiler';
+import {
+  cloneStability,
+  isValidFingerprint,
+  MAX_STABILITY_CANDIDATES,
+  sanitizeStability,
+} from '../shared/stability';
 import type {
   CorpusPresetId,
   CreateDatasetJobRequest,
@@ -28,6 +34,7 @@ import type {
   DatasetPresetSnapshot,
   DatasetUtterance,
   GenerateTtsRequest,
+  StabilitySettings,
 } from '../shared/types';
 import {
   concatWavsWithSilence,
@@ -36,8 +43,9 @@ import {
   resampleWavWithFfmpeg,
 } from './audio';
 import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
-import { GeminiApiError, generateGeminiTts, type TtsGenerationResult } from './gemini';
+import { GeminiApiError, type TtsGenerationResult } from './gemini';
 import type { LocalStore } from './store';
+import { generateStabilizedTts } from './ttsService';
 import { writeZipToStream, type ZipEntryInput } from './zip';
 
 const JOB_ID_RE = /^ds-[a-z0-9-]+$/;
@@ -173,8 +181,18 @@ function cloneDetail(job: DatasetJobDetail): DatasetJobDetail {
   return {
     ...job,
     stats: computeStats(job),
-    preset: { ...job.preset, controls: { ...job.preset.controls, emotions: [...job.preset.controls.emotions] } },
+    preset: {
+      ...job.preset,
+      controls: { ...job.preset.controls, emotions: [...job.preset.controls.emotions] },
+      stability: cloneStability(job.preset.stability),
+    },
     options: { ...job.options, formats: [...job.options.formats] },
+    anchorFingerprint: job.anchorFingerprint
+      ? {
+          ...job.anchorFingerprint,
+          bandEnergies: [...job.anchorFingerprint.bandEnergies],
+        }
+      : null,
     utterances: job.utterances.map((u) => ({ ...u, flags: [...u.flags] })),
   };
 }
@@ -220,7 +238,7 @@ export class DatasetJobManager {
   constructor(baseDir: string, store: LocalStore, deps?: DatasetJobDeps) {
     this.datasetsDir = path.join(baseDir, 'data', 'datasets');
     this.store = store;
-    this.generate = deps?.generate ?? generateGeminiTts;
+    this.generate = deps?.generate ?? generateStabilizedTts;
     this.checkFfmpeg = deps?.detectFfmpeg ?? detectFfmpeg;
     this.resample = deps?.resample ?? resampleWavWithFfmpeg;
     this.sleep = deps?.sleep ?? defaultSleep;
@@ -442,6 +460,13 @@ export class DatasetJobManager {
       typeof req.temperatureOverride === 'number' && Number.isFinite(req.temperatureOverride)
         ? Math.max(0, Math.min(2, Number(req.temperatureOverride.toFixed(2))))
         : null;
+    const stabilityCandidates =
+      typeof req.stabilityCandidates === 'number' && Number.isFinite(req.stabilityCandidates)
+        ? Math.max(
+            1,
+            Math.min(MAX_STABILITY_CANDIDATES, Math.floor(req.stabilityCandidates))
+          )
+        : null;
 
     const compiledStyle = compileStyleInstruction(
       preset.controls,
@@ -464,6 +489,7 @@ export class DatasetJobManager {
       useManualStyleOverride: preset.useManualStyleOverride,
       manualStyleOverride: preset.manualStyleOverride,
       compiledStyle,
+      stability: cloneStability(preset.stability),
     };
 
     const options: DatasetJobOptions = {
@@ -477,6 +503,7 @@ export class DatasetJobManager {
       sbv2SampleRate,
       rvcSampleRate,
       maxQualityRetries: MAX_QUALITY_RETRIES,
+      stabilityCandidates,
     };
 
     const nowDate = this.now();
@@ -562,6 +589,34 @@ export class DatasetJobManager {
     await Promise.allSettled([...this.persistQueues.values()]);
   }
 
+  /**
+   * Builds the job-local stability config: the preset's settings, the job's
+   * candidate override, the explicit temperature override (if any) and the
+   * voice anchor captured from the first successful utterance so that every
+   * later utterance is selected against the same reference voice.
+   */
+  private buildJobStability(job: DatasetJobDetail): StabilitySettings {
+    const base = sanitizeStability(job.preset.stability ?? null);
+    const overrideCandidates = job.options.stabilityCandidates;
+    const candidates =
+      typeof overrideCandidates === 'number' && Number.isFinite(overrideCandidates)
+        ? Math.max(1, Math.min(MAX_STABILITY_CANDIDATES, Math.floor(overrideCandidates)))
+        : base.candidates;
+    const tempOverride = job.options.temperatureOverride;
+    const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
+    const anchor = isValidFingerprint(job.anchorFingerprint)
+      ? job.anchorFingerprint
+      : base.anchorFingerprint;
+    return {
+      ...base,
+      candidates,
+      temperatureCap: hasTempOverride
+        ? Math.max(base.temperatureCap, Math.max(0, Math.min(2, tempOverride as number)))
+        : base.temperatureCap,
+      anchorFingerprint: anchor && isValidFingerprint(anchor) ? anchor : null,
+    };
+  }
+
   private buildTtsRequest(job: DatasetJobDetail, text: string): GenerateTtsRequest {
     const tempOverride = job.options.temperatureOverride;
     const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
@@ -579,6 +634,7 @@ export class DatasetJobManager {
       manualStyleOverride: job.preset.manualStyleOverride,
       script: text,
       saveToHistory: false,
+      stability: this.buildJobStability(job),
     };
   }
 
@@ -697,6 +753,8 @@ export class DatasetJobManager {
       clippingRatio: number;
       flags: DatasetUtterance['flags'];
       latencyMs: number;
+      driftDistance?: number;
+      driftWarning: boolean;
     } | null = null;
 
     let apiRetries = 0;
@@ -792,6 +850,16 @@ export class DatasetJobManager {
       // Reset API retry budget after a successful API response
       apiRetries = 0;
 
+      // Lock the voice anchor from the first successful take so every later
+      // utterance in this dataset is selected against the same reference voice.
+      if (
+        result.stability?.applied &&
+        isValidFingerprint(result.fingerprint) &&
+        !isValidFingerprint(job.anchorFingerprint)
+      ) {
+        job.anchorFingerprint = result.fingerprint;
+      }
+
       let processed: ReturnType<typeof postProcessDatasetWav>;
       try {
         processed = postProcessDatasetWav(result.wav.buffer, utterance.text.length);
@@ -820,6 +888,8 @@ export class DatasetJobManager {
         clippingRatio: processed.clippingRatio,
         flags: processed.flags,
         latencyMs: result.latencyMs,
+        driftDistance: result.stability?.driftDistance ?? undefined,
+        driftWarning: Boolean(result.stability?.driftWarning),
       };
 
       if (!bestCandidate || candidate.flags.length < bestCandidate.flags.length) {
@@ -855,6 +925,8 @@ export class DatasetJobManager {
     utterance.clippingRatio = bestCandidate.clippingRatio;
     utterance.flags = bestCandidate.flags;
     utterance.latencyMs = bestCandidate.latencyMs;
+    utterance.driftDistance = bestCandidate.driftDistance;
+    utterance.driftWarning = bestCandidate.driftWarning;
     utterance.error = undefined;
     utterance.updatedAt = this.now().toISOString();
     job.lastError = undefined;
