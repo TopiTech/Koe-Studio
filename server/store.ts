@@ -4,7 +4,13 @@ import path from 'node:path';
 import { createStarterPresets, DEFAULT_CONTROLS } from '../shared/catalog';
 import { clampSlider } from '../shared/promptCompiler';
 import { cloneStability, sanitizeStability } from '../shared/stability';
-import type { SpeakerSlot, TakeRecord, VoiceControls, VoicePreset } from '../shared/types';
+import type {
+  CustomTuningProfile,
+  SpeakerSlot,
+  TakeRecord,
+  VoiceControls,
+  VoicePreset,
+} from '../shared/types';
 import { isPlainObject, writeFileAtomic, writeJsonAtomic } from './fsUtil';
 
 const DEFAULT_SPEAKERS: SpeakerSlot[] = [
@@ -16,6 +22,8 @@ const DEFAULT_MODEL = 'gemini-3.8-flash-tts';
 const DEFAULT_VOICE = 'Kore';
 const DEFAULT_SAMPLE_TEXT = 'こんにちは。声のプリセットをテストしています。';
 const MAX_TAKES = 50;
+const MAX_CUSTOM_TUNINGS = 50;
+const MAX_TUNING_NAME_LENGTH = 80;
 const PRESET_ID_UNSAFE_RE = /[/\\\x00-\x1f\x7f]/;
 
 export class StoreValidationError extends Error {
@@ -129,6 +137,71 @@ function sanitizeControls(value: unknown, base: VoiceControls): VoiceControls {
   };
 }
 
+function cloneCustomTuning(tuning: CustomTuningProfile): CustomTuningProfile {
+  return {
+    ...tuning,
+    controls: {
+      ...tuning.controls,
+      emotions: [...tuning.controls.emotions],
+    },
+  };
+}
+
+function sanitizeCustomTunings(
+  value: unknown,
+  fallback: CustomTuningProfile[] = []
+): CustomTuningProfile[] {
+  if (!Array.isArray(value)) {
+    return fallback.map(cloneCustomTuning);
+  }
+  const seenIds = new Set<string>();
+  const result: CustomTuningProfile[] = [];
+  for (const raw of value) {
+    if (result.length >= MAX_CUSTOM_TUNINGS) break;
+    if (!isPlainObject(raw)) continue;
+
+    let id =
+      typeof raw.id === 'string' &&
+      raw.id.trim().length > 0 &&
+      raw.id.trim().length <= 80 &&
+      !PRESET_ID_UNSAFE_RE.test(raw.id.trim()) &&
+      raw.id.trim() !== '.' &&
+      raw.id.trim() !== '..' &&
+      !raw.id.trim().includes('..')
+        ? raw.id.trim()
+        : '';
+    if (!id || seenIds.has(id)) {
+      do {
+        id = `tuning-${crypto.randomUUID().slice(0, 8)}`;
+      } while (seenIds.has(id));
+    }
+    seenIds.add(id);
+
+    const rawName = typeof raw.name === 'string' ? raw.name.trim() : '';
+    const name = (rawName || 'カスタム設定').slice(0, MAX_TUNING_NAME_LENGTH);
+
+    const profile: CustomTuningProfile = {
+      id,
+      name,
+      controls: sanitizeControls(raw.controls, DEFAULT_CONTROLS),
+    };
+    if (typeof raw.temperature === 'number' && Number.isFinite(raw.temperature)) {
+      profile.temperature = sanitizeTemperature(raw.temperature, 0.7);
+    }
+    if (typeof raw.useTemperature === 'boolean') {
+      profile.useTemperature = raw.useTemperature;
+    }
+    if (typeof raw.useManualStyleOverride === 'boolean') {
+      profile.useManualStyleOverride = raw.useManualStyleOverride;
+    }
+    if (typeof raw.manualStyleOverride === 'string') {
+      profile.manualStyleOverride = raw.manualStyleOverride;
+    }
+    result.push(profile);
+  }
+  return result;
+}
+
 function buildPresetFromInput(
   input: Record<string, unknown>,
   id: string,
@@ -162,6 +235,7 @@ function buildPresetFromInput(
         ? input.sampleText
         : DEFAULT_SAMPLE_TEXT,
     stability: sanitizeStability(input.stability),
+    customTunings: sanitizeCustomTunings(input.customTunings, []),
     createdAt,
     updatedAt,
   };
@@ -204,6 +278,7 @@ function normalizeStoredPreset(raw: Record<string, unknown>): VoicePreset {
     manualStyleOverride: typeof raw.manualStyleOverride === 'string' ? raw.manualStyleOverride : '',
     sampleText: typeof raw.sampleText === 'string' ? raw.sampleText : DEFAULT_SAMPLE_TEXT,
     stability: sanitizeStability(raw.stability),
+    customTunings: sanitizeCustomTunings(raw.customTunings, []),
     createdAt,
     updatedAt,
   };
@@ -389,6 +464,10 @@ export class LocalStore {
           patch.stability !== undefined
             ? sanitizeStability(patch.stability, existing.stability)
             : cloneStability(existing.stability),
+        customTunings:
+          patch.customTunings !== undefined
+            ? sanitizeCustomTunings(patch.customTunings, existing.customTunings)
+            : existing.customTunings.map(cloneCustomTuning),
         createdAt: existing.createdAt,
         updatedAt: new Date().toISOString(),
       };

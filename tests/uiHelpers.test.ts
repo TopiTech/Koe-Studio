@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONTROLS, QUICK_VIBES, SAMPLE_SCRIPTS } from '../shared/catalog';
 import {
+  cloneCustomTuning,
+  createCustomTuningFromDraft,
   formatSampleScript,
   getActiveProSettingLabels,
   hasProOnlySettings,
   sanitizeDownloadFilename,
+  summarizeTuningProfile,
+  tuningMatchesDraft,
 } from '../src/utils/studioHelpers';
 
 describe('studio UI catalog and helpers', () => {
@@ -70,5 +74,69 @@ describe('studio UI catalog and helpers', () => {
   it('sanitizes download filenames safely', () => {
     expect(sanitizeDownloadFilename('朝のニュース / テスト')).toBe('朝のニュース_テスト');
     expect(sanitizeDownloadFilename('///', 'fallback')).toBe('fallback');
+  });
+
+  it('creates, clones, matches, and summarizes per-preset custom tuning profiles', () => {
+    const draft = {
+      controls: {
+        ...DEFAULT_CONTROLS,
+        pace: 1,
+        pitchTone: -1,
+        energy: 2,
+        expressiveness: 1,
+        intimacy: 0,
+        emotions: ['serious', 'calm'],
+        role: 'character',
+        accent: '標準的な日本語',
+        customStyle: '芯のある声で',
+      },
+      temperature: 0.55,
+      useTemperature: true,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+    };
+
+    const profile = createCustomTuningFromDraft('  バトル用  ', draft);
+    expect(profile.name).toBe('バトル用');
+    expect(profile.id).toMatch(/^tuning-/);
+    expect(profile.temperature).toBe(0.55);
+    expect(tuningMatchesDraft(profile, draft)).toBe(true);
+
+    // Emotion order difference should still match
+    expect(
+      tuningMatchesDraft(profile, {
+        ...draft,
+        controls: { ...draft.controls, emotions: ['calm', 'serious'] },
+      })
+    ).toBe(true);
+
+    // Modifying a slider breaks match
+    expect(
+      tuningMatchesDraft(profile, {
+        ...draft,
+        controls: { ...draft.controls, energy: 0 },
+      })
+    ).toBe(false);
+
+    // Minimal profile (without advanced fields) ignores temperature differences
+    const minimal = createCustomTuningFromDraft('スライダーのみ', draft, {
+      includeAdvanced: false,
+    });
+    expect(minimal.temperature).toBeUndefined();
+    expect(tuningMatchesDraft(minimal, { ...draft, temperature: 1.2 })).toBe(true);
+
+    // Clone does not share emotions array reference
+    const cloned = cloneCustomTuning(profile);
+    cloned.controls.emotions.push('cheerful');
+    expect(profile.controls.emotions).toHaveLength(2);
+
+    const summary = summarizeTuningProfile(profile.controls, {
+      temperature: profile.temperature,
+      useTemperature: profile.useTemperature,
+    });
+    expect(summary).toContain('テンポ: やや速め');
+    expect(summary).toContain('トーン: やや低め');
+    expect(summary).toContain('張り: 熱量高め');
+    expect(summary).toContain('T=0.55');
   });
 });

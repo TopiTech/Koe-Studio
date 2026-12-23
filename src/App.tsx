@@ -36,6 +36,7 @@ import {
 } from '../shared/stability';
 import type {
   CreateDatasetJobRequest,
+  CustomTuningProfile,
   CustomVoiceInfo,
   DatasetJobSummary,
   SpeakerMode,
@@ -47,6 +48,7 @@ import type {
   VoicePreset,
 } from '../shared/types';
 import { api } from './api';
+import { CustomTuningsBar } from './components/CustomTuningsBar';
 import { DatasetExportDialog } from './components/DatasetExportDialog';
 import { DatasetJobsPanel } from './components/DatasetJobsPanel';
 import { PresetSidebar } from './components/PresetSidebar';
@@ -56,16 +58,17 @@ import { TakeHistoryPanel } from './components/TakeHistoryPanel';
 import { VoicePicker } from './components/VoicePicker';
 import { WaveformPlayer } from './components/WaveformPlayer';
 import {
+  cloneCustomTuning,
+  ENERGY_LABELS,
+  EXPR_LABELS,
   formatSampleScript,
   getActiveProSettingLabels,
+  INTIMACY_LABELS,
+  PACE_LABELS,
   sanitizeDownloadFilename,
+  TONE_LABELS,
 } from './utils/studioHelpers';
 
-const PACE_LABELS = ['とてもゆっくり', 'ゆっくり', '標準', 'やや速め', '早口'];
-const TONE_LABELS = ['深く落ち着いた', 'やや低め', '自然', '明るい', '華やか'];
-const ENERGY_LABELS = ['ささやき', '静か', '標準', '張りがある', '熱量高め'];
-const EXPR_LABELS = ['淡々・フラット', '控えめ', '自然', '表現豊か', 'ドラマチック'];
-const INTIMACY_LABELS = ['マイク近く・親密', 'スタジオ標準', '会場アナウンス'];
 const MAX_IMPORT_JSON_BYTES = 4 * 1024 * 1024;
 const STORAGE_KEY_UI_MODE = 'koe-studio:ui-mode';
 
@@ -97,6 +100,7 @@ function createBlankDraft(defaultModel: string): Omit<VoicePreset, 'id' | 'creat
     manualStyleOverride: '',
     sampleText: 'こんにちは。これは声プリセットのテスト音声です。',
     stability: cloneStability(DEFAULT_STABILITY),
+    customTunings: [],
   };
 }
 
@@ -117,6 +121,9 @@ function toDraft(preset: VoicePreset): Omit<VoicePreset, 'id' | 'createdAt' | 'u
     manualStyleOverride: preset.manualStyleOverride,
     sampleText: preset.sampleText,
     stability: cloneStability(preset.stability),
+    customTunings: Array.isArray(preset.customTunings)
+      ? preset.customTunings.map(cloneCustomTuning)
+      : [],
   };
 }
 
@@ -494,6 +501,64 @@ export function App() {
       },
     }));
     showToast(`「${vibe.label}」の方向性を適用しました`);
+  };
+
+  const handleApplyCustomTuning = (tuning: CustomTuningProfile) => {
+    setDraft((prev) => ({
+      ...prev,
+      controls: {
+        ...tuning.controls,
+        emotions: [...tuning.controls.emotions],
+      },
+      ...(tuning.temperature !== undefined ? { temperature: tuning.temperature } : {}),
+      ...(tuning.useTemperature !== undefined ? { useTemperature: tuning.useTemperature } : {}),
+      ...(tuning.useManualStyleOverride !== undefined
+        ? { useManualStyleOverride: tuning.useManualStyleOverride }
+        : {}),
+      ...(tuning.manualStyleOverride !== undefined
+        ? { manualStyleOverride: tuning.manualStyleOverride }
+        : {}),
+    }));
+    showToast(`カスタム設定「${tuning.name}」を適用しました`);
+  };
+
+  const handleAddCustomTuning = (tuning: CustomTuningProfile) => {
+    setDraft((prev) => ({
+      ...prev,
+      customTunings: [...prev.customTunings, cloneCustomTuning(tuning)],
+    }));
+    showToast(`カスタム設定「${tuning.name}」を追加しました（「保存」で確定）`);
+  };
+
+  const handleUpdateCustomTuning = (tuning: CustomTuningProfile) => {
+    setDraft((prev) => ({
+      ...prev,
+      customTunings: prev.customTunings.map((t) =>
+        t.id === tuning.id ? cloneCustomTuning(tuning) : t
+      ),
+    }));
+    showToast(`カスタム設定「${tuning.name}」を上書き更新しました（「保存」で確定）`);
+  };
+
+  const handleRenameCustomTuning = (id: string, name: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      customTunings: prev.customTunings.map((t) => (t.id === id ? { ...t, name } : t)),
+    }));
+    showToast(`カスタム設定名を「${name}」に変更しました（「保存」で確定）`);
+  };
+
+  const handleDeleteCustomTuning = (id: string) => {
+    const target = draftRef.current.customTunings.find((t) => t.id === id);
+    setDraft((prev) => ({
+      ...prev,
+      customTunings: prev.customTunings.filter((t) => t.id !== id),
+    }));
+    showToast(
+      target
+        ? `カスタム設定「${target.name}」を削除しました（「保存」で確定）`
+        : 'カスタム設定を削除しました'
+    );
   };
 
   const toggleEmotion = (id: string) => {
@@ -1616,6 +1681,25 @@ export function App() {
                 </button>
               </div>
 
+              <CustomTuningsBar
+                key={activePresetId ?? 'new'}
+                tunings={draft.customTunings}
+                draftSnapshot={{
+                  controls: draft.controls,
+                  temperature: draft.temperature,
+                  useTemperature: draft.useTemperature,
+                  useManualStyleOverride: draft.useManualStyleOverride,
+                  manualStyleOverride: draft.manualStyleOverride,
+                }}
+                proMode={proMode}
+                onApplyTuning={handleApplyCustomTuning}
+                onAddTuning={handleAddCustomTuning}
+                onUpdateTuning={handleUpdateCustomTuning}
+                onRenameTuning={handleRenameCustomTuning}
+                onDeleteTuning={handleDeleteCustomTuning}
+              />
+
+              <div className="vibe-section-label">共通テンプレート</div>
               <div className="vibe-row" aria-label="クイック雰囲気プリセット">
                 {QUICK_VIBES.map((vibe) => (
                   <button

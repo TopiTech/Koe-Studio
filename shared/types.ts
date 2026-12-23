@@ -24,6 +24,17 @@ export interface SpeakerSlot {
   styleNote: string;
 }
 
+/** Named, per-preset reusable voice-tuning configuration. */
+export interface CustomTuningProfile {
+  id: string;
+  name: string;
+  controls: VoiceControls;
+  temperature?: number;
+  useTemperature?: boolean;
+  useManualStyleOverride?: boolean;
+  manualStyleOverride?: string;
+}
+
 /**
  * Acoustic fingerprint of a rendered take, used to measure voice-timbre drift
  * between takes of the same preset. All values are derived deterministically
@@ -97,6 +108,7 @@ export interface VoicePreset {
   manualStyleOverride: string;
   sampleText: string;
   stability: StabilitySettings;
+  customTunings: CustomTuningProfile[];
   createdAt: string;
   updatedAt: string;
 }

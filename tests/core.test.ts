@@ -449,7 +449,70 @@ describe('LocalStore', () => {
 
     const unsafeCreated = await store.createPreset({ id: 'a/b', name: 'SafeId' });
     expect(unsafeCreated.id).toMatch(/^preset-/);
+    expect(unsafeCreated.customTunings).toEqual([]);
     await expect(store.createPreset('not-an-object')).rejects.toBeInstanceOf(StoreValidationError);
     await expect(store.importPresets(['bad'])).rejects.toBeInstanceOf(StoreValidationError);
+  });
+
+  it('persists and sanitizes per-preset customTunings across create, update, and import', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-tunings-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+
+    const created = await store.createPreset({
+      name: 'チューニングテスト',
+      customTunings: [
+        null,
+        {
+          id: '../bad',
+          name: '  バトル  ',
+          controls: { pace: 9, pitchTone: -1, energy: 2, emotions: ['serious', 123] },
+          temperature: 0.556,
+          useTemperature: true,
+        },
+        {
+          id: 'dup-id',
+          name: '一回目',
+          controls: { pace: 0 },
+        },
+        {
+          id: 'dup-id',
+          name: '二回目',
+          controls: { pace: -1 },
+        },
+      ],
+    });
+
+    expect(created.customTunings).toHaveLength(3);
+    expect(created.customTunings[0].id).toMatch(/^tuning-/);
+    expect(created.customTunings[0].name).toBe('バトル');
+    expect(created.customTunings[0].controls.pace).toBe(2);
+    expect(created.customTunings[0].controls.emotions).toEqual(['serious']);
+    expect(created.customTunings[0].temperature).toBe(0.56);
+    expect(created.customTunings[1].id).toBe('dup-id');
+    expect(created.customTunings[2].id).toMatch(/^tuning-/);
+
+    const updated = await store.updatePreset(created.id, {
+      customTunings: [
+        ...created.customTunings,
+        {
+          id: 'whisper',
+          name: 'ささやき',
+          controls: { energy: -2, intimacy: -1, emotions: ['whisper'] },
+          useManualStyleOverride: true,
+          manualStyleOverride: 'Soft whisper',
+        },
+      ],
+    });
+    expect(updated?.customTunings).toHaveLength(4);
+    expect(updated?.customTunings[3].manualStyleOverride).toBe('Soft whisper');
+
+    // Unrelated update preserves existing customTunings
+    const favUpdated = await store.updatePreset(created.id, { favorite: true });
+    expect(favUpdated?.customTunings).toHaveLength(4);
+
+    // Reload from disk verifies persistence
+    const reloaded = (await store.listPresets()).find((p) => p.id === created.id);
+    expect(reloaded?.customTunings).toHaveLength(4);
   });
 });
