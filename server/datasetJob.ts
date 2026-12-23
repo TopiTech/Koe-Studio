@@ -19,8 +19,10 @@ import {
 import { compileStyleInstruction } from '../shared/promptCompiler';
 import {
   cloneStability,
+  derivePresetSeed,
   isValidFingerprint,
   MAX_STABILITY_CANDIDATES,
+  MAX_STABILITY_SEED,
   sanitizeStability,
 } from '../shared/stability';
 import type {
@@ -35,6 +37,7 @@ import type {
   DatasetUtterance,
   GenerateTtsRequest,
   StabilitySettings,
+  VoiceFingerprint,
 } from '../shared/types';
 import {
   concatWavsWithSilence,
@@ -55,6 +58,7 @@ const MAX_QUALITY_RETRIES = 2;
 const MAX_UTTERANCES_PER_JOB = 5000;
 const MAX_UTTERANCE_CHARS = 2000;
 const RVC_SILENCE_SEC = 0.3;
+const RETRY_SEED_STRIDE = 1000003;
 
 export class DatasetHttpError extends Error {
   readonly status: number;
@@ -595,7 +599,7 @@ export class DatasetJobManager {
    * voice anchor captured from the first successful utterance so that every
    * later utterance is selected against the same reference voice.
    */
-  private buildJobStability(job: DatasetJobDetail): StabilitySettings {
+  private buildJobStability(job: DatasetJobDetail, retryOffset = 0): StabilitySettings {
     const base = sanitizeStability(job.preset.stability ?? null);
     const overrideCandidates = job.options.stabilityCandidates;
     const candidates =
@@ -607,8 +611,27 @@ export class DatasetJobManager {
     const anchor = isValidFingerprint(job.anchorFingerprint)
       ? job.anchorFingerprint
       : base.anchorFingerprint;
+
+    let seed = base.seed;
+    if (base.enabled && retryOffset > 0) {
+      const baseSeed =
+        base.seed !== null
+          ? base.seed
+          : derivePresetSeed({
+              model: job.preset.model,
+              mode: 'single',
+              voiceName: job.preset.voiceName,
+              speakers: [],
+              controls: job.preset.controls,
+              useManualStyleOverride: job.preset.useManualStyleOverride,
+              manualStyleOverride: job.preset.manualStyleOverride,
+            });
+      seed = (baseSeed + retryOffset * RETRY_SEED_STRIDE) % (MAX_STABILITY_SEED + 1);
+    }
+
     return {
       ...base,
+      seed,
       candidates,
       temperatureCap: hasTempOverride
         ? Math.max(base.temperatureCap, Math.max(0, Math.min(2, tempOverride as number)))
@@ -617,7 +640,11 @@ export class DatasetJobManager {
     };
   }
 
-  private buildTtsRequest(job: DatasetJobDetail, text: string): GenerateTtsRequest {
+  private buildTtsRequest(
+    job: DatasetJobDetail,
+    text: string,
+    retryOffset = 0
+  ): GenerateTtsRequest {
     const tempOverride = job.options.temperatureOverride;
     const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
     return {
@@ -634,7 +661,7 @@ export class DatasetJobManager {
       manualStyleOverride: job.preset.manualStyleOverride,
       script: text,
       saveToHistory: false,
-      stability: this.buildJobStability(job),
+      stability: this.buildJobStability(job, retryOffset),
     };
   }
 
@@ -755,6 +782,7 @@ export class DatasetJobManager {
       latencyMs: number;
       driftDistance?: number;
       driftWarning: boolean;
+      fingerprint: VoiceFingerprint | null;
     } | null = null;
 
     let apiRetries = 0;
@@ -782,9 +810,10 @@ export class DatasetJobManager {
       }
 
       utterance.attempts += 1;
+      const retryOffset = Math.max(0, utterance.attempts - 1);
       let result: TtsGenerationResult;
       try {
-        result = await this.generate(this.buildTtsRequest(job, utterance.text), {
+        result = await this.generate(this.buildTtsRequest(job, utterance.text, retryOffset), {
           signal: controller.signal,
         });
       } catch (err) {
@@ -850,16 +879,6 @@ export class DatasetJobManager {
       // Reset API retry budget after a successful API response
       apiRetries = 0;
 
-      // Lock the voice anchor from the first successful take so every later
-      // utterance in this dataset is selected against the same reference voice.
-      if (
-        result.stability?.applied &&
-        isValidFingerprint(result.fingerprint) &&
-        !isValidFingerprint(job.anchorFingerprint)
-      ) {
-        job.anchorFingerprint = result.fingerprint;
-      }
-
       let processed: ReturnType<typeof postProcessDatasetWav>;
       try {
         processed = postProcessDatasetWav(result.wav.buffer, utterance.text.length);
@@ -890,6 +909,10 @@ export class DatasetJobManager {
         latencyMs: result.latencyMs,
         driftDistance: result.stability?.driftDistance ?? undefined,
         driftWarning: Boolean(result.stability?.driftWarning),
+        fingerprint:
+          result.stability?.applied && isValidFingerprint(result.fingerprint)
+            ? result.fingerprint
+            : null,
       };
 
       if (!bestCandidate || candidate.flags.length < bestCandidate.flags.length) {
@@ -917,6 +940,15 @@ export class DatasetJobManager {
     }
 
     await writeFileAtomic(this.wavFile(job.id, utterance.id), bestCandidate.buffer);
+
+    // Lock the voice anchor only after a validated, non-silent take is committed.
+    if (
+      bestCandidate.fingerprint &&
+      !bestCandidate.flags.includes('near_silent') &&
+      !isValidFingerprint(job.anchorFingerprint)
+    ) {
+      job.anchorFingerprint = bestCandidate.fingerprint;
+    }
 
     utterance.status = 'done';
     utterance.durationSec = bestCandidate.durationSec;

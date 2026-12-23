@@ -132,9 +132,9 @@ export function WaveformPlayer({
     };
   }, [audioUrl]);
 
-  // Auto-play newly generated take
+  // Auto-play newly generated take (skip initial mount when autoPlayKey is 0 / empty)
   useEffect(() => {
-    if (!audioUrl || autoPlayKey === undefined) return;
+    if (!audioUrl || !autoPlayKey) return;
     const el = audioRef.current;
     if (!el) return;
     el.currentTime = 0;

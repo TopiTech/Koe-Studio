@@ -17,6 +17,7 @@ import { DatasetJobManager } from '../server/datasetJob';
 import { GeminiApiError, parseGeminiErrorResponse } from '../server/gemini';
 import { createApp } from '../server/index';
 import { LocalStore } from '../server/store';
+import { createVoiceStabilizer } from '../server/ttsService';
 import { createZipBuffer } from '../server/zip';
 import {
   ITA_CORPUS,
@@ -745,6 +746,75 @@ describe('DatasetJobManager', () => {
       .then(() => true)
       .catch(() => false);
     expect(jobDirExists).toBe(false);
+  });
+
+  it('shifts seed on quality retries to bypass stabilizer cache and locks anchor only after valid audio', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-stability-retry-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({
+      name: 'Stabilized Dataset',
+      mode: 'single',
+      voiceName: 'Kore',
+      stability: {
+        enabled: true,
+        seed: 12345,
+        candidates: 1,
+        temperatureCap: 0.3,
+        loudnessNormalize: true,
+        driftGuard: true,
+        maxDrift: 0.35,
+        anchorFingerprint: null,
+      },
+    });
+
+    const seenSeeds: Array<number | null | undefined> = [];
+    let rawCalls = 0;
+    const stabilizer = createVoiceStabilizer({
+      generate: async (req) => {
+        rawCalls += 1;
+        seenSeeds.push(req.stability?.seed);
+        // First call returns near-silent audio (flagged); second call returns healthy speech
+        const amp = rawCalls === 1 ? 0 : 12000;
+        return {
+          wav: {
+            buffer: makeSineWav({ durationSec: 1.0, amplitude: amp, freqHz: 220 }),
+            durationSec: 1.0,
+            sampleRate: 24000,
+            channels: 1,
+            bitDepth: 16,
+          },
+          compiledStyle: 'natural',
+          latencyMs: 15,
+        };
+      },
+    });
+
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: (req, opts) => stabilizer.generateStabilized(req, opts),
+    });
+
+    const created = await manager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: 'テスト発話です。',
+      minIntervalMs: 0,
+      stabilityCandidates: 1,
+    });
+
+    const finished = await manager.waitForJob(created.id);
+    expect(finished?.status).toBe('completed');
+    expect(finished?.stats.done).toBe(1);
+    expect(finished?.stats.flagged).toBe(0);
+    // Must have called underlying generator twice with distinct seeds (not a cache hit on silent audio)
+    expect(rawCalls).toBe(2);
+    expect(seenSeeds[0]).toBe(12345);
+    expect(seenSeeds[1]).not.toBe(12345);
+    // Anchor must be locked to the valid second take (non-silent), NOT the silent first attempt
+    expect(finished?.anchorFingerprint).not.toBeNull();
+    expect(finished?.anchorFingerprint?.rmsDb).toBeGreaterThan(-30);
   });
 });
 

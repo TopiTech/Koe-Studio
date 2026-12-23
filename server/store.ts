@@ -129,11 +129,19 @@ function buildPresetFromInput(
   };
 }
 
-/** Ensures presets saved before stability support still expose full defaults. */
+/** Ensures presets loaded from disk (including legacy files) expose full, valid fields. */
 function normalizeStoredPreset(preset: VoicePreset): VoicePreset {
+  const raw = preset as Partial<VoicePreset>;
   return {
     ...preset,
-    stability: sanitizeStability((preset as Partial<VoicePreset>).stability),
+    tags: sanitizeTags(raw.tags, []),
+    speakers: sanitizeSpeakers(raw.speakers, DEFAULT_SPEAKERS),
+    temperature: sanitizeTemperature(raw.temperature, 0.7),
+    useTemperature: raw.useTemperature !== false,
+    controls: sanitizeControls(raw.controls, DEFAULT_CONTROLS),
+    useManualStyleOverride: Boolean(raw.useManualStyleOverride),
+    manualStyleOverride: typeof raw.manualStyleOverride === 'string' ? raw.manualStyleOverride : '',
+    stability: sanitizeStability(raw.stability),
   };
 }
 

@@ -129,7 +129,9 @@ export function normalizeGeminiAudioToWav(rawBytes: Buffer, mimeType?: string): 
     return inspectWavBuffer(rawBytes);
   }
   const sampleRate = parseSampleRate(mimeType, 24000);
-  return wrapPcmAsWav(rawBytes, sampleRate, 1, 16);
+  const aligned =
+    rawBytes.length % 2 === 0 ? rawBytes : rawBytes.subarray(0, rawBytes.length - 1);
+  return wrapPcmAsWav(aligned, sampleRate, 1, 16);
 }
 
 /**

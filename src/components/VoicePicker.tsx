@@ -293,7 +293,7 @@ export function VoicePicker({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: '2px 4px' }}
-                          disabled={deletingVoiceId === voice.id}
+                          disabled={deletingVoiceId !== null}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleDeleteClick(voice.id);

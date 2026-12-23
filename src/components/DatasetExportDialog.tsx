@@ -169,6 +169,7 @@ export function DatasetExportDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (selectedFormats.length === 0) {
       setError('出力ツールを1つ以上選択してください。');
       return;

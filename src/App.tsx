@@ -55,6 +55,7 @@ const TONE_LABELS = ['深く落ち着いた', 'やや低め', '自然', '明る�
 const ENERGY_LABELS = ['ささやき', '静か', '標準', '張りがある', '熱量高め'];
 const EXPR_LABELS = ['淡々・フラット', '控えめ', '自然', '表現豊か', 'ドラマチック'];
 const INTIMACY_LABELS = ['マイク近く・親密', 'スタジオ標準', '会場アナウンス'];
+const MAX_IMPORT_JSON_BYTES = 4 * 1024 * 1024;
 
 function sanitizeDownloadFilename(name: string, fallback = 'audio'): string {
   const cleaned = name
@@ -136,6 +137,7 @@ export function App() {
   const [generating, setGenerating] = useState(false);
   const [auditioningVoice, setAuditioningVoice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [updatingAnchor, setUpdatingAnchor] = useState(false);
   const [deletingTakeId, setDeletingTakeId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -144,6 +146,7 @@ export function App() {
   const scriptRef = useRef<HTMLTextAreaElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const busyFavoriteIdsRef = useRef(new Set<string>());
   const activePresetIdRef = useRef<string | null>(activePresetId);
   activePresetIdRef.current = activePresetId;
 
@@ -461,57 +464,73 @@ export function App() {
   };
 
   const handleToggleFavorite = async (preset: VoicePreset) => {
+    if (busyFavoriteIdsRef.current.has(preset.id)) return;
+    busyFavoriteIdsRef.current.add(preset.id);
     try {
       const updated = await api.updatePreset(preset.id, { favorite: !preset.favorite });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activePresetId === updated.id) {
+      if (activePresetIdRef.current === updated.id) {
         setDraft((prev) => ({ ...prev, favorite: updated.favorite }));
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'お気に入り更新に失敗しました');
+    } finally {
+      busyFavoriteIdsRef.current.delete(preset.id);
     }
   };
 
   const handleSetAnchor = async (take: TakeRecord) => {
-    if (!activePreset || !take.fingerprint) return;
+    const targetPreset = activePreset;
+    if (!targetPreset || !take.fingerprint || updatingAnchor) return;
+    setUpdatingAnchor(true);
     try {
       const nextStability: StabilitySettings = {
-        ...cloneStability(activePreset.stability),
+        ...cloneStability(targetPreset.stability),
         anchorFingerprint: take.fingerprint,
         driftGuard: true,
       };
-      const updated = await api.updatePreset(activePreset.id, { stability: nextStability });
+      const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      setDraft((prev) => ({
-        ...prev,
-        stability: {
-          ...prev.stability,
-          anchorFingerprint: updated.stability?.anchorFingerprint ?? take.fingerprint ?? null,
-          driftGuard: true,
-        },
-      }));
+      if (activePresetIdRef.current === targetPreset.id) {
+        setDraft((prev) => ({
+          ...prev,
+          stability: {
+            ...prev.stability,
+            anchorFingerprint: updated.stability?.anchorFingerprint ?? take.fingerprint ?? null,
+            driftGuard: true,
+          },
+        }));
+      }
       showToast('このテイクの声質を基準（アンカー）に固定しました');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'アンカーの保存に失敗しました');
+    } finally {
+      setUpdatingAnchor(false);
     }
   };
 
   const handleClearAnchor = async () => {
-    if (!activePreset) return;
+    const targetPreset = activePreset;
+    if (!targetPreset || updatingAnchor) return;
+    setUpdatingAnchor(true);
     try {
       const nextStability: StabilitySettings = {
-        ...cloneStability(activePreset.stability),
+        ...cloneStability(targetPreset.stability),
         anchorFingerprint: null,
       };
-      const updated = await api.updatePreset(activePreset.id, { stability: nextStability });
+      const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      setDraft((prev) => ({
-        ...prev,
-        stability: { ...prev.stability, anchorFingerprint: null },
-      }));
+      if (activePresetIdRef.current === targetPreset.id) {
+        setDraft((prev) => ({
+          ...prev,
+          stability: { ...prev.stability, anchorFingerprint: null },
+        }));
+      }
       showToast('声紋アンカーを解除しました');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'アンカーの解除に失敗しました');
+    } finally {
+      setUpdatingAnchor(false);
     }
   };
 
@@ -530,6 +549,10 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > MAX_IMPORT_JSON_BYTES) {
+      setErrorMsg('プリセットファイルが大きすぎます（上限 4MB）。');
+      return;
+    }
     try {
       const text = await file.text();
       const parsed: unknown = JSON.parse(text);
@@ -557,6 +580,7 @@ export function App() {
   };
 
   const handleGenerate = async () => {
+    if (generating) return;
     if (!draft.sampleText.trim()) {
       setErrorMsg('読み上げテキストを入力してください。');
       return;
@@ -599,6 +623,7 @@ export function App() {
   };
 
   const handleAuditionVoice = async (voiceName: string, label?: string) => {
+    if (auditioningVoice !== null) return;
     setAuditioningVoice(voiceName);
     setErrorMsg(null);
     const displayLabel = label || voiceName;
@@ -639,8 +664,10 @@ export function App() {
     prompt: string,
     speakerIndex?: number
   ): Promise<boolean> => {
+    if (designingVoice) return false;
     setDesigningVoice(true);
     setErrorMsg(null);
+    const targetPresetId = activePresetIdRef.current;
     try {
       const res = await api.designVoice({
         displayName,
@@ -649,15 +676,17 @@ export function App() {
         languageCode: 'ja-JP',
       });
       setCustomVoices((prev) => [res.voice, ...prev.filter((v) => v.id !== res.voice.id)]);
-      if (typeof speakerIndex === 'number') {
-        setDraft((prev) => ({
-          ...prev,
-          speakers: prev.speakers.map((s, i) =>
-            i === speakerIndex ? { ...s, voiceName: res.voice.id } : s
-          ),
-        }));
-      } else {
-        setDraft((prev) => ({ ...prev, voiceName: res.voice.id }));
+      if (activePresetIdRef.current === targetPresetId) {
+        if (typeof speakerIndex === 'number') {
+          setDraft((prev) => ({
+            ...prev,
+            speakers: prev.speakers.map((s, i) =>
+              i === speakerIndex ? { ...s, voiceName: res.voice.id } : s
+            ),
+          }));
+        } else {
+          setDraft((prev) => ({ ...prev, voiceName: res.voice.id }));
+        }
       }
       if (res.sampleAudioUrl) {
         setPreviewAudio({
@@ -1329,10 +1358,14 @@ export function App() {
                 シード固定・Temperature上限・ラウドネス統一・候補選抜・声紋アンカーで、同じプリセットから常に同じ声質を再現します。
               </div>
 
-              <div
+              <fieldset
+                disabled={!draft.stability.enabled}
                 style={{
+                  border: 0,
+                  padding: 0,
+                  margin: 0,
+                  minWidth: 0,
                   opacity: draft.stability.enabled ? 1 : 0.45,
-                  pointerEvents: draft.stability.enabled ? 'auto' : 'none',
                 }}
               >
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
@@ -1518,6 +1551,7 @@ export function App() {
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
+                      disabled={updatingAnchor}
                       onClick={handleClearAnchor}
                     >
                       解除
@@ -1528,7 +1562,7 @@ export function App() {
                 <div className="section-hint" style={{ marginTop: 10 }}>
                   候補数×生成回数分のAPIリクエストを消費します。Temperature 0.00 のときは完全貪欲サンプリングのため自動的に1本になります。
                 </div>
-              </div>
+              </fieldset>
             </div>
           </div>
         </section>
@@ -1755,6 +1789,7 @@ export function App() {
                               type="button"
                               className="btn btn-ghost btn-icon"
                               title="このテイクの声質を基準（アンカー）に固定"
+                              disabled={updatingAnchor}
                               onClick={() => handleSetAnchor(take)}
                             >
                               <Target size={13} />

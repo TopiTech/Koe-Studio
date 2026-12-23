@@ -137,29 +137,41 @@ export interface StabilitySeedSource {
   manualStyleOverride: string;
 }
 
+function clampSliderValue(value: unknown, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return Math.max(min, Math.min(max, 0));
+  }
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
 /**
  * Canonical identity string for a preset. Two presets that produce the same
  * payload produce the same string, so the derived seed and cache key are stable
- * regardless of object key order or emotion click order.
+ * regardless of object key order, emotion click order, or unused mode fields.
  */
 export function stabilityIdentitySource(source: StabilitySeedSource): string {
   const controls = source.controls ?? ({} as VoiceControls);
-  const speakers = Array.isArray(source.speakers) ? source.speakers.slice(0, 2) : [];
+  const isMulti = source.mode === 'multi';
+  const speakers =
+    isMulti && Array.isArray(source.speakers)
+      ? source.speakers.slice(0, 2).map((s, i) => ({
+          label: canonicalizeText(s?.label) || `s${i + 1}`,
+          voiceName: canonicalizeText(s?.voiceName),
+          styleNote: canonicalizeText(s?.styleNote),
+        }))
+      : [];
   return JSON.stringify({
-    model: source.model,
+    model: canonicalizeText(source.model),
     mode: source.mode,
-    voiceName: source.voiceName,
-    speakers: speakers.map((s, i) => ({
-      label: canonicalizeText(s?.label) || `s${i + 1}`,
-      voiceName: canonicalizeText(s?.voiceName),
-      styleNote: canonicalizeText(s?.styleNote),
-    })),
+    voiceName: isMulti ? '' : canonicalizeText(source.voiceName),
+    speakers,
     controls: {
-      pace: controls.pace,
-      pitchTone: controls.pitchTone,
-      energy: controls.energy,
-      expressiveness: controls.expressiveness,
-      intimacy: controls.intimacy,
+      pace: clampSliderValue(controls.pace, -2, 2),
+      pitchTone: clampSliderValue(controls.pitchTone, -2, 2),
+      energy: clampSliderValue(controls.energy, -2, 2),
+      expressiveness: clampSliderValue(controls.expressiveness, -2, 2),
+      intimacy: clampSliderValue(controls.intimacy, -1, 1),
       emotions: canonicalEmotionIds(controls.emotions),
       role: canonicalizeText(controls.role),
       accent: canonicalizeText(controls.accent),
@@ -346,8 +358,9 @@ export function selectStableCandidate(
   }
 
   if (n === 1) {
-    const anchorValid = isValidFingerprint(anchor);
-    const distance = anchorValid ? fingerprintDistance(valid[0], anchor) : null;
+    const first = valid[0];
+    const anchorValid = isValidFingerprint(anchor) && first !== null;
+    const distance = anchorValid ? fingerprintDistance(first, anchor) : null;
     return {
       index: 0,
       reference: anchorValid ? 'anchor' : 'single',
@@ -383,6 +396,15 @@ export function selectStableCandidate(
   }
 
   // Medoid: minimal total distance to every other candidate
+  const validCount = valid.filter((v) => v !== null).length;
+  if (validCount === 0) {
+    return { index: 0, reference: 'single', driftDistance: null, driftWarning: false };
+  }
+  if (validCount === 1) {
+    const onlyIndex = valid.findIndex((v) => v !== null);
+    return { index: onlyIndex, reference: 'single', driftDistance: null, driftWarning: false };
+  }
+
   let bestIndex = 0;
   let bestScore = Number.POSITIVE_INFINITY;
   let bestMean = 0;
@@ -404,7 +426,7 @@ export function selectStableCandidate(
   }
   return {
     index: bestIndex,
-    reference: n >= 2 ? 'medoid' : 'single',
+    reference: 'medoid',
     driftDistance: Number.isFinite(bestMean) ? Number(bestMean.toFixed(4)) : null,
     driftWarning: false,
   };

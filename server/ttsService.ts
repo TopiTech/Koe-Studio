@@ -133,13 +133,14 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       });
       const cfg = sanitizeStability(req.stability ?? null);
       const keyMaterial = JSON.stringify({
+        model: req.model,
         contents: payload.contents,
         generationConfig: payload.generationConfig,
         anchor: cfg.anchorFingerprint,
         driftGuard: cfg.driftGuard,
         loudness: cfg.loudnessNormalize,
         maxDrift: cfg.maxDrift,
-        candidates: cfg.candidates,
+        candidates: payload.stability.candidates,
       });
       return crypto.createHash('sha256').update(keyMaterial).digest('hex');
     } catch {
@@ -162,7 +163,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       ...base,
       enabled: true,
       seed,
-      temperatureCap: Math.max(0, Math.min(1, temperature)),
+      temperatureCap: Math.max(0, Math.min(2, temperature)),
     };
     return {
       ...req,

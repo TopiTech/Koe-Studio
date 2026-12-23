@@ -384,6 +384,12 @@ export async function generateGeminiTts(
   }
 
   const rawBytes = Buffer.from(audioPart.inlineData.data, 'base64');
+  if (rawBytes.length === 0) {
+    throw new GeminiApiError('空の音声データが返却されました。再試行してください。', {
+      status: 502,
+      retryable: true,
+    });
+  }
   const wav = normalizeGeminiAudioToWav(rawBytes, audioPart.inlineData.mimeType);
 
   return {

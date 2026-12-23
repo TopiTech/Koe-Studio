@@ -9,7 +9,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DATASET_FORMAT_CATALOG } from '../../shared/datasetFormats';
 import type {
   DatasetFormatId,
@@ -63,14 +63,19 @@ export function DatasetJobsPanel({
   const [details, setDetails] = useState<Record<string, DatasetJobDetail>>({});
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
   const [downloadFormatsMap, setDownloadFormatsMap] = useState<Record<string, DatasetFormatId[]>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const busySetRef = useRef(new Set<string>());
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const getDownloadFormats = (job: DatasetJobSummary): DatasetFormatId[] => {
     const custom = downloadFormatsMap[job.id];
-    if (custom) return custom;
+    const base = custom ?? job.options.formats;
     return hasFfmpeg
-      ? job.options.formats
-      : job.options.formats.filter((f) => f !== 'piper' && f !== 'coeiroink');
+      ? base
+      : base.filter((f) => f !== 'piper' && f !== 'coeiroink');
   };
 
   const toggleDownloadFormat = (job: DatasetJobSummary, formatId: DatasetFormatId) => {
@@ -86,9 +91,10 @@ export function DatasetJobsPanel({
     : undefined;
 
   useEffect(() => {
-    if (!expandedId || !expandedJobUpdatedAt) return;
+    if (!expandedId) return;
     const controller = new AbortController();
     let cancelled = false;
+    setLoadingDetail(expandedId);
     api
       .getDatasetJob(expandedId, controller.signal)
       .then((detail) => {
@@ -96,8 +102,16 @@ export function DatasetJobsPanel({
           setDetails((prev) => ({ ...prev, [expandedId]: detail }));
         }
       })
-      .catch(() => {
-        // Ignore abort/transient refresh failures while polling
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        if (!detailsRef.current[expandedId]) {
+          onErrorRef.current(err instanceof Error ? err.message : '詳細の取得に失敗しました');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingDetail((prev) => (prev === expandedId ? null : prev));
+        }
       });
     return () => {
       cancelled = true;
@@ -111,11 +125,13 @@ export function DatasetJobsPanel({
     successMsg: string,
     opts?: { isDelete?: boolean }
   ) => {
-    setBusyId(jobId);
+    if (busySetRef.current.has(jobId)) return;
+    busySetRef.current.add(jobId);
+    setBusyIds((prev) => ({ ...prev, [jobId]: true }));
     try {
       await fn();
       if (opts?.isDelete) {
-        if (expandedId === jobId) setExpandedId(null);
+        setExpandedId((prev) => (prev === jobId ? null : prev));
         setDetails((prev) => {
           const next = { ...prev };
           delete next[jobId];
@@ -128,35 +144,21 @@ export function DatasetJobsPanel({
         });
       }
       await onRefresh();
-      if (!opts?.isDelete && expandedId === jobId) {
-        const detail = await api.getDatasetJob(jobId).catch(() => null);
-        if (detail) {
-          setDetails((prev) => ({ ...prev, [jobId]: detail }));
-        }
-      }
       onToast(successMsg);
     } catch (err) {
       onError(err instanceof Error ? err.message : '操作に失敗しました');
     } finally {
-      setBusyId(null);
+      busySetRef.current.delete(jobId);
+      setBusyIds((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
     }
   };
 
-  const toggleExpand = async (jobId: string) => {
-    if (expandedId === jobId) {
-      setExpandedId(null);
-      return;
-    }
-    setExpandedId(jobId);
-    setLoadingDetail(jobId);
-    try {
-      const detail = await api.getDatasetJob(jobId);
-      setDetails((prev) => ({ ...prev, [jobId]: detail }));
-    } catch (err) {
-      onError(err instanceof Error ? err.message : '詳細の取得に失敗しました');
-    } finally {
-      setLoadingDetail((prev) => (prev === jobId ? null : prev));
-    }
+  const toggleExpand = (jobId: string) => {
+    setExpandedId((prev) => (prev === jobId ? null : jobId));
   };
 
   if (jobs.length === 0) {
@@ -176,7 +178,7 @@ export function DatasetJobsPanel({
         const isExpanded = expandedId === job.id;
         const detail = details[job.id];
         const dlFormats = getDownloadFormats(job);
-        const busy = busyId === job.id;
+        const busy = Boolean(busyIds[job.id]);
 
         return (
           <div key={job.id} className={`job-card ${isActive ? 'active' : ''}`}>
@@ -378,8 +380,8 @@ export function DatasetJobsPanel({
                       ? api.getDatasetDownloadUrl(
                           job.id,
                           dlFormats,
-                          job.options.sbv2SampleRate,
-                          job.options.rvcSampleRate
+                          hasFfmpeg ? job.options.sbv2SampleRate : 24000,
+                          hasFfmpeg ? job.options.rvcSampleRate : 24000
                         )
                       : undefined
                   }

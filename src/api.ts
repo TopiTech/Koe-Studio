@@ -43,12 +43,14 @@ async function requestJson<T>(
   }
 
   let res: Response;
+  let rawText: string;
   try {
     res = await fetch(url, {
       ...init,
       headers,
       signal,
     });
+    rawText = await res.text();
   } catch (err) {
     if (init?.signal?.aborted) {
       throw err;
@@ -60,8 +62,6 @@ async function requestJson<T>(
   } finally {
     window.clearTimeout(timer);
   }
-
-  const rawText = await res.text();
   if (!res.ok) {
     let errorMsg: string | undefined;
     if (rawText) {

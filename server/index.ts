@@ -336,6 +336,14 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
   });
 
   app.post('/api/tts/generate', async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClose);
+
     try {
       if (!isPlainObject(req.body)) {
         res.status(400).json({ error: 'リクエストボディはオブジェクトである必要があります' });
@@ -363,7 +371,10 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         }
       }
 
-      const result = await generateStabilizedTts(normalizedReq);
+      const result = await generateStabilizedTts(normalizedReq, { signal: abortController.signal });
+      if (abortController.signal.aborted || res.destroyed) {
+        return;
+      }
 
       const voiceSummary =
         normalizedReq.mode === 'multi' && safeSpeakers.length >= 2
@@ -411,9 +422,16 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         result.wav.buffer
       );
 
-      res.json({ take });
+      if (!res.destroyed && !res.headersSent) {
+        res.json({ take });
+      }
     } catch (err) {
+      if (isAbortError(err) || res.destroyed || res.headersSent) {
+        return;
+      }
       sendGeminiError(res, err, '音声生成に失敗しました');
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -675,6 +693,7 @@ if (isMain) {
       if (manager) {
         await manager.shutdown();
       }
+      server.closeIdleConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       process.exit(0);
     })();

@@ -214,6 +214,15 @@ describe('audio normalization', () => {
     expect(normalized.buffer.length).toBe(original.length);
     expect(normalized.durationSec).toBe(0.5);
   });
+
+  it('aligns odd-length raw 16-bit PCM buffers to even byte length', () => {
+    const oddPcm = Buffer.alloc(4801, 0);
+    const wav = normalizeGeminiAudioToWav(oddPcm, 'audio/L16;codec=pcm;rate=24000');
+
+    expect(wav.buffer.length).toBe(44 + 4800);
+    expect(wav.buffer.readUInt32LE(40)).toBe(4800);
+    expect(wav.durationSec).toBe(0.1);
+  });
 });
 
 describe('LocalStore', () => {

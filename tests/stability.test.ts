@@ -187,6 +187,45 @@ describe('stability configuration resolution', () => {
       derivePresetSeed({ ...base, controls: controlsA })
     );
     expect(reordered).toContain('cheerful');
+
+    // Single-speaker seed must be identical whether unused speakers array is populated (UI) or empty (datasetJob)
+    const singleWithSpeakers = derivePresetSeed({
+      ...base,
+      speakers: [
+        { id: 's1', label: 'A', voiceName: 'Aoede', styleNote: 'note' },
+        { id: 's2', label: 'B', voiceName: 'Puck', styleNote: 'note2' },
+      ],
+      controls: controlsA,
+    });
+    const singleWithoutSpeakers = derivePresetSeed({
+      ...base,
+      speakers: [],
+      controls: controlsA,
+    });
+    expect(singleWithSpeakers).toBe(singleWithoutSpeakers);
+
+    // Multi-speaker seed must ignore unused single voiceName
+    const multiA = derivePresetSeed({
+      ...base,
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: 'A', voiceName: 'Aoede', styleNote: '' },
+        { id: 's2', label: 'B', voiceName: 'Puck', styleNote: '' },
+      ],
+      controls: controlsA,
+    });
+    const multiB = derivePresetSeed({
+      ...base,
+      mode: 'multi',
+      voiceName: 'Fenrir',
+      speakers: [
+        { id: 's1', label: 'A', voiceName: 'Aoede', styleNote: '' },
+        { id: 's2', label: 'B', voiceName: 'Puck', styleNote: '' },
+      ],
+      controls: controlsA,
+    });
+    expect(multiA).toBe(multiB);
   });
 
   it('caps temperature and clamps candidate counts defensively', () => {
@@ -358,6 +397,23 @@ describe('candidate selection', () => {
     const drifted = selectStableCandidate([outlier, near], center, 0.01);
     expect(drifted.driftWarning).toBe(true);
     expect(drifted.driftDistance).toBeGreaterThan(0.01);
+
+    // Invalid fingerprints must not report false zero drift
+    const singleInvalid = selectStableCandidate([null], center, 0.18);
+    expect(singleInvalid).toEqual({
+      index: 0,
+      reference: 'single',
+      driftDistance: null,
+      driftWarning: false,
+    });
+
+    const allInvalidMedoid = selectStableCandidate([null, null], null, 0.18);
+    expect(allInvalidMedoid).toEqual({
+      index: 0,
+      reference: 'single',
+      driftDistance: null,
+      driftWarning: false,
+    });
   });
 });
 
@@ -477,6 +533,36 @@ describe('voice stabilizer service', () => {
     expect(legacy.stability.applied).toBe(false);
     expect(calls).toHaveLength(2);
   });
+
+  it('preserves temperatureCap > 1.0 and isolates cache entries across different models', async () => {
+    const { generate, calls } = buildFakeGenerate();
+    const stabilizer = createVoiceStabilizer({ generate });
+
+    const highTemp = await stabilizer.generateStabilized(
+      makeRequest({
+        model: 'gemini-3.8-flash-tts',
+        temperature: 1.5,
+        useTemperature: true,
+        stability: { ...DEFAULT_STABILITY, seed: 777, candidates: 1, temperatureCap: 1.6 },
+      })
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].temperature).toBe(1.5);
+    expect(calls[0].stability?.temperatureCap).toBe(1.5);
+    expect(highTemp.stability.temperature).toBe(1.5);
+
+    // Switching model with the exact same manual seed must NOT return cached audio from the other model
+    const otherModel = await stabilizer.generateStabilized(
+      makeRequest({
+        model: 'gemini-3.8-flash-lite-tts',
+        temperature: 1.5,
+        useTemperature: true,
+        stability: { ...DEFAULT_STABILITY, seed: 777, candidates: 1, temperatureCap: 1.6 },
+      })
+    );
+    expect(calls).toHaveLength(2);
+    expect(otherModel.stability.cacheHit).toBe(false);
+  });
 });
 
 describe('LocalStore stability persistence', () => {
@@ -523,6 +609,8 @@ describe('LocalStore stability persistence', () => {
     const store = new LocalStore(tmp);
     const presets = await store.listPresets();
     expect(presets[0].stability).toEqual(DEFAULT_STABILITY);
+    // Legacy empty speakers array is normalized to 2 valid speaker slots
+    expect(presets[0].speakers).toHaveLength(2);
 
     const created = await store.createPreset({ name: '安定化テスト' });
     expect(created.stability).toEqual(DEFAULT_STABILITY);
