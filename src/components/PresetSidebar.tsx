@@ -41,7 +41,7 @@ export function PresetSidebar({
   }, [presets, query, filter]);
 
   return (
-    <aside className="pane">
+    <aside className="pane preset-pane">
       <div className="pane-head">
         <h2 className="pane-title">プリセット ({presets.length})</h2>
         <button type="button" className="btn btn-primary btn-sm" onClick={onCreateNew}>
@@ -89,7 +89,7 @@ export function PresetSidebar({
 
       <div className="preset-list">
         {filtered.length === 0 ? (
-          <div style={{ padding: 16, textAlign: 'center', color: 'var(--ink-secondary)', fontSize: 12.5 }}>
+          <div className="preset-empty" style={{ padding: 16, textAlign: 'center', color: 'var(--ink-secondary)', fontSize: 12.5 }}>
             一致するプリセットがありません。
           </div>
         ) : (

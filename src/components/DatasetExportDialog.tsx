@@ -255,7 +255,7 @@ export function DatasetExportDialog({
             <label className="field-label" htmlFor="dataset-speaker-slug">
               話者ID（ZIP内フォルダ名・英数字推奨）
             </label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="speaker-slug-row">
               <input
                 id="dataset-speaker-slug"
                 type="text"
@@ -264,7 +264,7 @@ export function DatasetExportDialog({
                 onChange={(e) => setSpeakerSlug(e.target.value)}
                 placeholder="例: my_voice"
               />
-              <span className="badge mono" style={{ whiteSpace: 'nowrap' }}>
+              <span className="badge mono slug-normalized">
                 → {normalizedSlug}
               </span>
             </div>
@@ -338,7 +338,7 @@ export function DatasetExportDialog({
             </select>
 
             <div style={{ marginTop: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+              <div className="corpus-tools">
                 {corpusPreset === 'custom' ? (
                   <span className="section-hint">
                     1行1発話（または <span className="mono">ID:本文</span> 形式）で入力
@@ -405,7 +405,7 @@ export function DatasetExportDialog({
                       />
                       Temperature を上書き（推奨 0.3〜0.5）
                     </label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div className="temperature-override-row">
                       <input
                         type="range"
                         className="studio-range"
@@ -461,7 +461,7 @@ export function DatasetExportDialog({
                     />
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div className="sample-rate-grid">
                     <div>
                       <label className="field-label" htmlFor="dataset-sbv2-rate">
                         SBV2 レート

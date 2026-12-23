@@ -23,3 +23,5 @@ data/
 Thumbs.db
 
 
+# agents
+.commandcode/

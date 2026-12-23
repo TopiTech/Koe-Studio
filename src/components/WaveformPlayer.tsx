@@ -175,18 +175,30 @@ export function WaveformPlayer({
     ctx.fillStyle = '#1e2936';
     ctx.fillRect(0, Math.floor(height / 2), width, 1);
 
-    const bars = peaks.length > 0 ? peaks : Array.from({ length: 64 }, () => 0.08);
+    const sourceBars = peaks.length > 0 ? peaks : Array.from({ length: 64 }, () => 0.08);
     const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
-    const gap = 2;
-    const barWidth = Math.max(1.5, (width - 16 - gap * (bars.length - 1)) / bars.length);
+    const availableWidth = Math.max(1, width - 16);
+    const gap = sourceBars.length <= Math.floor((availableWidth + 2) / 3) ? 2 : 1;
+    const maxBars = Math.max(1, Math.floor((availableWidth + gap) / (1 + gap)));
+    const barCount = Math.min(sourceBars.length, maxBars);
+    const bars = Array.from({ length: barCount }, (_, i) => {
+      const start = Math.floor((i * sourceBars.length) / barCount);
+      const end = Math.floor(((i + 1) * sourceBars.length) / barCount);
+      let max = 0;
+      for (let j = start; j < end; j++) {
+        max = Math.max(max, sourceBars[j]);
+      }
+      return max;
+    });
+    const barWidth = (availableWidth - gap * (barCount - 1)) / barCount;
+    const headX = 8 + progress * availableWidth;
 
     bars.forEach((amp, i) => {
       const x = 8 + i * (barWidth + gap);
       const barH = Math.max(4, amp * (height - 16));
       const y = (height - barH) / 2;
-      const ratio = i / bars.length;
       ctx.fillStyle = audioUrl
-        ? ratio <= progress
+        ? x <= headX
           ? '#4589ff'
           : '#3c4d63'
         : '#232f3e';
@@ -194,7 +206,6 @@ export function WaveformPlayer({
     });
 
     if (audioUrl && duration > 0) {
-      const headX = 8 + progress * (width - 16);
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(headX - 1, 4, 2, height - 8);
     }
@@ -219,7 +230,10 @@ export function WaveformPlayer({
     if (!el || !canvas || !duration) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ratio = Math.max(
+      0,
+      Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16))
+    );
     el.currentTime = ratio * duration;
     setCurrentTime(el.currentTime);
   };
@@ -231,7 +245,7 @@ export function WaveformPlayer({
           <div className="player-title">{title}</div>
           {subtitle && <div>{subtitle}</div>}
         </div>
-        <div className="mono">
+        <div className="player-time mono">
           {formatTime(currentTime)} / {formatTime(duration)}
         </div>
       </div>
@@ -272,7 +286,7 @@ export function WaveformPlayer({
       />
 
       <div className="player-controls">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div className="player-transport">
           <button
             type="button"
             className={`player-btn-dark ${playing ? 'active' : ''}`}

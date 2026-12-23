@@ -133,7 +133,7 @@ export function VoicePicker({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+        <div className="voice-slot-actions">
           <button
             type="button"
             className="btn btn-sm"
@@ -166,8 +166,8 @@ export function VoicePicker({
 
       {expanded && (
         <div className="voice-drawer">
-          <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-            <div className="search-input-wrap" style={{ flex: 1 }}>
+          <div className="voice-picker-tools">
+            <div className="search-input-wrap voice-search">
               <Search size={13} className="search-icon" />
               <input
                 type="text"
@@ -217,7 +217,7 @@ export function VoicePicker({
                 value={newPrompt}
                 onChange={(e) => setNewPrompt(e.target.value)}
               />
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <div className="voice-creator-actions">
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -275,7 +275,7 @@ export function VoicePicker({
                   >
                     <div className="voice-card-top">
                       <span className="voice-card-name">{voice.displayName}</span>
-                      <div style={{ display: 'flex', gap: 2 }}>
+                      <div className="voice-card-actions">
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -340,7 +340,7 @@ export function VoicePicker({
                     <span className="voice-card-name">{voice.name}</span>
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
+                      className="btn btn-ghost btn-sm touch-icon-button"
                       style={{ padding: '2px 5px' }}
                       disabled={auditioningVoice !== null}
                       onClick={(e) => {

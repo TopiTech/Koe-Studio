@@ -755,7 +755,7 @@ export function App() {
         />
 
         {/* Center Pane: Voice Parameter Console */}
-        <section className="pane">
+        <section className="pane editor-pane">
           <div className="editor-bar">
             <input
               type="text"
@@ -797,7 +797,7 @@ export function App() {
               {activePreset && isDirty && (
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-ghost btn-sm touch-icon-button"
                   onClick={() => selectPreset(activePreset)}
                   title="保存済みの状態に戻す"
                 >
@@ -807,7 +807,7 @@ export function App() {
               {activePreset && (
                 <button
                   type="button"
-                  className="btn btn-danger btn-sm"
+                  className="btn btn-danger btn-sm touch-icon-button"
                   onClick={handleDeletePreset}
                   disabled={saving}
                   title="このプリセットを削除"
@@ -1148,7 +1148,7 @@ export function App() {
             <div className="section-block">
               <div className="section-head">
                 <h3 className="section-title">Temperature（表現のゆらぎ）</h3>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                <label className="inline-check temperature-toggle" style={{ gap: 6 }}>
                   <input
                     type="checkbox"
                     checked={draft.useTemperature}
@@ -1182,8 +1182,8 @@ export function App() {
               </div>
 
               <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-seam)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 500 }}>
+                <div className="manual-style-head">
+                  <label className="manual-style-toggle">
                     <input
                       type="checkbox"
                       checked={draft.useManualStyleOverride}
@@ -1232,7 +1232,7 @@ export function App() {
         </section>
 
         {/* Right Pane: Script, Generate, Waveform & History */}
-        <section className="pane">
+        <section className="pane studio-pane">
           <div className="pane-head">
             <h2 className="pane-title">台本 & 音声スタジオ</h2>
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
@@ -1399,7 +1399,7 @@ export function App() {
                             <span className="mono">{(take.latencyMs / 1000).toFixed(1)}s生成</span>
                           </div>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        <div className="take-actions">
                           <button
                             type="button"
                             className="btn btn-ghost btn-icon"

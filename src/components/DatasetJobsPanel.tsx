@@ -328,8 +328,7 @@ export function DatasetJobsPanel({
 
               <button
                 type="button"
-                className="btn btn-ghost btn-icon"
-                style={{ marginLeft: 'auto' }}
+                className="btn btn-ghost btn-icon job-delete-action"
                 title="ジョブと生成音声を削除"
                 disabled={busy}
                 onClick={() => {
@@ -424,8 +423,7 @@ export function DatasetJobsPanel({
                           {u.status === 'done' && (
                             <button
                               type="button"
-                              className="btn btn-ghost btn-icon"
-                              style={{ width: 24, height: 24 }}
+                              className="btn btn-ghost btn-icon utterance-play"
                               title="試聴"
                               onClick={() => onPlayUtterance(job.id, job.preset.name, u.id, u.text)}
                             >
