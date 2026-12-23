@@ -989,6 +989,13 @@ button:disabled {
   color: var(--accent-signal);
 }
 
+.custom-tuning-chip.editing {
+  background: var(--accent-signal-soft);
+  border-color: var(--accent-signal);
+  color: var(--accent-signal);
+  box-shadow: 0 0 0 1px var(--accent-signal);
+}
+
 .custom-tuning-dot {
   width: 6px;
   height: 6px;
@@ -1048,12 +1055,26 @@ button:disabled {
   border-top: 1px solid var(--border-seam);
 }
 
+.custom-tuning-actions.is-editing {
+  margin: 0 -4px -2px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-signal-border);
+  background: var(--bg-surface);
+}
+
 .custom-tuning-status {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
   color: var(--ink-secondary);
+  flex-wrap: wrap;
+}
+
+.custom-tuning-edit-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
 }
 
 .custom-tuning-action-btns {

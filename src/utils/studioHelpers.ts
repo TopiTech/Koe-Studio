@@ -169,6 +169,44 @@ export function tuningMatchesDraft(
   return true;
 }
 
+export interface CustomTuningBarState {
+  activeTuning: CustomTuningProfile | null;
+  editingTuning: CustomTuningProfile | null;
+  isEditing: boolean;
+  hasPendingChanges: boolean;
+}
+
+export function resolveCustomTuningBarState(params: {
+  tunings: CustomTuningProfile[];
+  draft: TuningDraftSnapshot;
+  selectedId: string | null;
+  editingId: string | null;
+}): CustomTuningBarState {
+  const { tunings, draft, selectedId, editingId } = params;
+  const editingTuning = editingId ? tunings.find((t) => t.id === editingId) ?? null : null;
+  if (editingTuning) {
+    return {
+      activeTuning: editingTuning,
+      editingTuning,
+      isEditing: true,
+      hasPendingChanges: !tuningMatchesDraft(editingTuning, draft),
+    };
+  }
+
+  const selectedTuning = selectedId ? tunings.find((t) => t.id === selectedId) ?? null : null;
+  const activeTuning =
+    selectedTuning && tuningMatchesDraft(selectedTuning, draft)
+      ? selectedTuning
+      : tunings.find((t) => tuningMatchesDraft(t, draft)) ?? null;
+
+  return {
+    activeTuning,
+    editingTuning: null,
+    isEditing: false,
+    hasPendingChanges: false,
+  };
+}
+
 export function summarizeTuningProfile(
   controls: VoiceControls,
   opts?: {

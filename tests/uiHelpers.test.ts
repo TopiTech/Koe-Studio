@@ -8,6 +8,7 @@ import {
   formatSampleScript,
   getActiveProSettingLabels,
   hasProOnlySettings,
+  resolveCustomTuningBarState,
   sanitizeDownloadFilename,
   summarizeTuningProfile,
   tuningMatchesDraft,
@@ -141,6 +142,122 @@ describe('studio UI catalog and helpers', () => {
     expect(summary).toContain('トーン: やや低め');
     expect(summary).toContain('張り: 熱量高め');
     expect(summary).toContain('T=0.55');
+  });
+
+  it('tracks custom tuning dirty state only during explicit edit mode', () => {
+    const baseDraft = {
+      controls: { ...DEFAULT_CONTROLS, pace: 0, pitchTone: 0, energy: 0 },
+      temperature: 0.7,
+      useTemperature: true,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+    };
+    const modifiedDraft = {
+      ...baseDraft,
+      controls: { ...baseDraft.controls, pace: 2, emotions: ['calm'] },
+    };
+    const profileA = createCustomTuningFromDraft('名乗り', baseDraft, { existingId: 'tuning-a' });
+    const profileB = createCustomTuningFromDraft('別設定', modifiedDraft, { existingId: 'tuning-b' });
+    const duplicateA = createCustomTuningFromDraft('名乗り2', baseDraft, { existingId: 'tuning-a2' });
+
+    // Outside edit mode, matching draft shows activeTuning without pending changes
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA, profileB],
+        draft: baseDraft,
+        selectedId: profileA.id,
+        editingId: null,
+      })
+    ).toEqual({
+      activeTuning: profileA,
+      editingTuning: null,
+      isEditing: false,
+      hasPendingChanges: false,
+    });
+
+    // Outside edit mode, tweaking controls or selecting another template must NOT mark profileA dirty
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA],
+        draft: modifiedDraft,
+        selectedId: profileA.id,
+        editingId: null,
+      })
+    ).toEqual({
+      activeTuning: null,
+      editingTuning: null,
+      isEditing: false,
+      hasPendingChanges: false,
+    });
+
+    // Outside edit mode, switching draft to match profileB highlights profileB cleanly
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA, profileB],
+        draft: modifiedDraft,
+        selectedId: profileA.id,
+        editingId: null,
+      })
+    ).toEqual({
+      activeTuning: profileB,
+      editingTuning: null,
+      isEditing: false,
+      hasPendingChanges: false,
+    });
+
+    // Duplicate profiles preserve the explicitly selected one when it still matches
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA, duplicateA],
+        draft: baseDraft,
+        selectedId: duplicateA.id,
+        editingId: null,
+      }).activeTuning
+    ).toBe(duplicateA);
+
+    // Edit mode keeps target pinned and computes pending changes against it
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA, profileB],
+        draft: baseDraft,
+        selectedId: profileA.id,
+        editingId: profileA.id,
+      })
+    ).toEqual({
+      activeTuning: profileA,
+      editingTuning: profileA,
+      isEditing: true,
+      hasPendingChanges: false,
+    });
+
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA, profileB],
+        draft: modifiedDraft,
+        selectedId: profileA.id,
+        editingId: profileA.id,
+      })
+    ).toEqual({
+      activeTuning: profileA,
+      editingTuning: profileA,
+      isEditing: true,
+      hasPendingChanges: true,
+    });
+
+    // Stale editingId falls back safely to non-editing state
+    expect(
+      resolveCustomTuningBarState({
+        tunings: [profileA],
+        draft: modifiedDraft,
+        selectedId: profileA.id,
+        editingId: 'missing-id',
+      })
+    ).toEqual({
+      activeTuning: null,
+      editingTuning: null,
+      isEditing: false,
+      hasPendingChanges: false,
+    });
   });
 
   it('computes dataset progress and generation estimates accurately across stability modes', () => {

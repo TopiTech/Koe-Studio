@@ -1,8 +1,9 @@
-import { Check, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import type { CustomTuningProfile } from '../../shared/types';
 import {
   createCustomTuningFromDraft,
+  resolveCustomTuningBarState,
   summarizeTuningProfile,
   tuningMatchesDraft,
   type TuningDraftSnapshot,
@@ -30,20 +31,25 @@ export function CustomTuningsBar({
   onDeleteTuning,
 }: CustomTuningsBarProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [includeAdvanced, setIncludeAdvanced] = useState(true);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
 
-  const selectedTuning = tunings.find((t) => t.id === selectedId) ?? null;
-  const matchedTuning = tunings.find((t) => tuningMatchesDraft(t, draftSnapshot)) ?? null;
-  const activeTuning = selectedTuning ?? matchedTuning;
-  const activeMatches = activeTuning ? tuningMatchesDraft(activeTuning, draftSnapshot) : false;
+  const { activeTuning, editingTuning, isEditing, hasPendingChanges } =
+    resolveCustomTuningBarState({
+      tunings,
+      draft: draftSnapshot,
+      selectedId,
+      editingId,
+    });
   const effectiveIncludeAdvanced = proMode && includeAdvanced;
 
   const openCreator = () => {
     setRenamingId(null);
+    setEditingId(null);
     setCreating((v) => !v);
     setNewName('');
   };
@@ -56,33 +62,50 @@ export function CustomTuningsBar({
     });
     onAddTuning(created);
     setSelectedId(created.id);
+    setEditingId(null);
     setNewName('');
     setCreating(false);
   };
 
   const handleSelect = (tuning: CustomTuningProfile) => {
+    if (editingTuning?.id === tuning.id) return;
     setSelectedId(tuning.id);
+    setEditingId(null);
     setRenamingId(null);
     onApplyTuning(tuning);
   };
 
-  const handleOverwrite = () => {
+  const startEdit = () => {
     if (!activeTuning) return;
+    setCreating(false);
+    setRenamingId(null);
+    setEditingId(activeTuning.id);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+  };
+
+  const handleOverwrite = () => {
+    if (!editingTuning || !hasPendingChanges) return;
     const hasAdvanced =
-      activeTuning.temperature !== undefined ||
-      activeTuning.useTemperature !== undefined ||
-      activeTuning.useManualStyleOverride !== undefined ||
-      activeTuning.manualStyleOverride !== undefined;
-    const updated = createCustomTuningFromDraft(activeTuning.name, draftSnapshot, {
-      existingId: activeTuning.id,
+      editingTuning.temperature !== undefined ||
+      editingTuning.useTemperature !== undefined ||
+      editingTuning.useManualStyleOverride !== undefined ||
+      editingTuning.manualStyleOverride !== undefined;
+    const updated = createCustomTuningFromDraft(editingTuning.name, draftSnapshot, {
+      existingId: editingTuning.id,
       includeAdvanced: hasAdvanced,
     });
     onUpdateTuning(updated);
+    setSelectedId(updated.id);
+    setEditingId(null);
   };
 
   const startRename = () => {
     if (!activeTuning) return;
     setCreating(false);
+    setEditingId(null);
     setRenamingId(activeTuning.id);
     setRenameText(activeTuning.name);
   };
@@ -100,6 +123,7 @@ export function CustomTuningsBar({
     if (!activeTuning) return;
     onDeleteTuning(activeTuning.id);
     setSelectedId(null);
+    setEditingId(null);
     setRenamingId(null);
   };
 
@@ -193,7 +217,8 @@ export function CustomTuningsBar({
           <div className="custom-tuning-chips">
             {tunings.map((tuning) => {
               const isMatched = tuningMatchesDraft(tuning, draftSnapshot);
-              const isSelected = activeTuning?.id === tuning.id;
+              const isChipEditing = editingTuning?.id === tuning.id;
+              const isSelected = activeTuning?.id === tuning.id && !isChipEditing;
               const summary = summarizeTuningProfile(tuning.controls, {
                 temperature: tuning.temperature,
                 useTemperature: tuning.useTemperature,
@@ -203,8 +228,8 @@ export function CustomTuningsBar({
                 <button
                   key={tuning.id}
                   type="button"
-                  className={`custom-tuning-chip ${isSelected ? 'selected' : ''} ${isMatched ? 'matched' : ''}`}
-                  aria-pressed={isSelected}
+                  className={`custom-tuning-chip ${isSelected ? 'selected' : ''} ${isChipEditing ? 'editing' : ''} ${isMatched ? 'matched' : ''}`}
+                  aria-pressed={isSelected || isChipEditing}
                   onClick={() => handleSelect(tuning)}
                   title={`${tuning.name}\n${summary}`}
                 >
@@ -216,7 +241,7 @@ export function CustomTuningsBar({
           </div>
 
           {activeTuning && (
-            <div className="custom-tuning-actions">
+            <div className={`custom-tuning-actions ${isEditing ? 'is-editing' : ''}`}>
               {renamingId === activeTuning.id ? (
                 <div className="custom-tuning-rename-row">
                   <input
@@ -252,24 +277,54 @@ export function CustomTuningsBar({
                     取消
                   </button>
                 </div>
+              ) : isEditing ? (
+                <>
+                  <span className="custom-tuning-status">
+                    <span className="badge badge-accent">編集中</span>
+                    <strong>{activeTuning.name}</strong>
+                    {hasPendingChanges ? (
+                      <span className="badge badge-warn">変更あり</span>
+                    ) : (
+                      <span className="custom-tuning-edit-hint">調整して上書きできます</span>
+                    )}
+                  </span>
+                  <div className="custom-tuning-action-btns">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${hasPendingChanges ? 'btn-primary' : ''}`}
+                      disabled={!hasPendingChanges}
+                      onClick={handleOverwrite}
+                      title="現在のスライダー・感情・演出設定で上書き更新"
+                    >
+                      <RefreshCw size={12} />
+                      上書き
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={cancelEdit}
+                      title="上書きせずに編集モードを終了"
+                    >
+                      <X size={12} />
+                      編集終了
+                    </button>
+                  </div>
+                </>
               ) : (
                 <>
                   <span className="custom-tuning-status">
                     選択中: <strong>{activeTuning.name}</strong>
-                    {!activeMatches && <span className="badge badge-warn">変更あり</span>}
                   </span>
                   <div className="custom-tuning-action-btns">
-                    {!activeMatches && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleOverwrite}
-                        title="現在のスライダー・感情・演出設定で上書き更新"
-                      >
-                        <RefreshCw size={12} />
-                        上書き
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={startEdit}
+                      title="このカスタム設定の編集モードを開始"
+                    >
+                      <SlidersHorizontal size={12} />
+                      編集
+                    </button>
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
