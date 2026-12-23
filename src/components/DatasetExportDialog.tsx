@@ -42,6 +42,7 @@ interface DatasetExportDialogProps {
   preset: VoicePreset;
   customVoices: CustomVoiceInfo[];
   hasFfmpeg: boolean;
+  proMode?: boolean;
   onClose: () => void;
   onSubmit: (req: CreateDatasetJobRequest) => Promise<void>;
 }
@@ -50,6 +51,7 @@ export function DatasetExportDialog({
   preset,
   customVoices,
   hasFfmpeg,
+  proMode = false,
   onClose,
   onSubmit,
 }: DatasetExportDialogProps) {
@@ -65,7 +67,7 @@ export function DatasetExportDialog({
   const [speakerSlug, setSpeakerSlug] = useState(() =>
     sanitizeSpeakerSlug(preset.name, preset.voiceName)
   );
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(proMode);
   const [useTempOverride, setUseTempOverride] = useState(false);
   const [temperatureOverride, setTemperatureOverride] = useState(0.35);
   const [concurrency, setConcurrency] = useState(1);

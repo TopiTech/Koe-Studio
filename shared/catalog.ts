@@ -126,6 +126,152 @@ export const VOCAL_CUES: VocalCueOption[] = [
   { tag: '<chuckle>', label: 'くすっと笑う' },
 ];
 
+export interface QuickVibeOption {
+  id: string;
+  label: string;
+  description: string;
+  controls: Partial<VoiceControls>;
+}
+
+export const QUICK_VIBES: QuickVibeOption[] = [
+  {
+    id: 'neutral',
+    label: '標準',
+    description: 'フラットで素直なバランス',
+    controls: {
+      pace: 0,
+      pitchTone: 0,
+      energy: 0,
+      expressiveness: 0,
+      intimacy: 0,
+      emotions: ['calm'],
+      role: 'narrator',
+    },
+  },
+  {
+    id: 'calm_read',
+    label: '落ち着き朗読',
+    description: 'ゆったり穏やかで聴き疲れしない語り口',
+    controls: {
+      pace: -1,
+      pitchTone: 0,
+      energy: -1,
+      expressiveness: 1,
+      intimacy: 0,
+      emotions: ['calm'],
+      role: 'audiobook',
+    },
+  },
+  {
+    id: 'bright',
+    label: '明るく軽快',
+    description: '笑顔が浮かぶ前向きで軽やかなトーン',
+    controls: {
+      pace: 1,
+      pitchTone: 1,
+      energy: 1,
+      expressiveness: 1,
+      intimacy: 0,
+      emotions: ['cheerful'],
+      role: 'assistant',
+    },
+  },
+  {
+    id: 'whisper',
+    label: 'ささやき親密',
+    description: 'マイクに近い距離感の静かな語り',
+    controls: {
+      pace: -1,
+      pitchTone: -1,
+      energy: -2,
+      expressiveness: 1,
+      intimacy: -1,
+      emotions: ['whisper', 'calm'],
+      role: 'radio',
+    },
+  },
+  {
+    id: 'news',
+    label: 'ニュース明瞭',
+    description: '輪郭がはっきりした信頼感のある報道調',
+    controls: {
+      pace: 0,
+      pitchTone: 1,
+      energy: 1,
+      expressiveness: 0,
+      intimacy: 0,
+      emotions: ['calm'],
+      role: 'news',
+    },
+  },
+  {
+    id: 'dramatic',
+    label: 'ドラマチック',
+    description: '抑揚と熱量のある印象的な演技',
+    controls: {
+      pace: 0,
+      pitchTone: 0,
+      energy: 2,
+      expressiveness: 2,
+      intimacy: 1,
+      emotions: ['excited'],
+      role: 'character',
+    },
+  },
+];
+
+export interface SampleScriptOption {
+  id: string;
+  label: string;
+  mode: 'single' | 'multi';
+  text: string;
+}
+
+export const SAMPLE_SCRIPTS: SampleScriptOption[] = [
+  {
+    id: 'single-news',
+    label: '朝のニュース原稿',
+    mode: 'single',
+    text: 'おはようございます。時刻は午前7時になりました。全国的に晴れる見込みですが、午後はにわか雨にご注意ください。',
+  },
+  {
+    id: 'single-story',
+    label: '物語のひと節',
+    mode: 'single',
+    text: '窓の外では細い雨が街灯の光を静かに揺らしていた。<short pause> 彼女は熱い紅茶をひと口含み、古い手帳を開いた。',
+  },
+  {
+    id: 'single-emotion',
+    label: '感情の変化・タグ入り',
+    mode: 'single',
+    text: 'えっ、本当なの？ <gasp> ずっと待っていたんだよ。<short pause> <chuckle> なんだか、まだ夢を見ているみたいだ。',
+  },
+  {
+    id: 'single-whisper',
+    label: '深夜ラジオ風',
+    mode: 'single',
+    text: 'こんばんは。<short pause> 今日も一日、本当におつかれさまでした。少しだけ肩の力を抜いて、ゆっくり休んでくださいね。',
+  },
+  {
+    id: 'single-articulation',
+    label: '滑舌・テンポ確認',
+    mode: 'single',
+    text: '本日のプロジェクト進捗会議では、音声合成の再現性とノイズ低減、さらにデータセット出力手順の見直しを行います。',
+  },
+  {
+    id: 'multi-podcast',
+    label: 'ポッドキャスト対談',
+    mode: 'multi',
+    text: '{A}: こんにちは！今日も声づくりの話をお届けします。\n{B}: よろしくお願いします！テンポや抑揚を少し変えるだけで、印象がガラッと変わりますよね。\n{A}: ほんとそうですよね。まずは聞き比べから試してみましょう。',
+  },
+  {
+    id: 'multi-banter',
+    label: '軽快な掛け合い',
+    mode: 'multi',
+    text: '{A}: ねえねえ、さっきの音声テスト聴いた？\n{B}: うん、すごく自然だったよ！ <chuckle> ちょっとテンション高すぎたかもだけど。\n{A}: いやいや、それくらい明るいほうが元気が出るって！',
+  },
+];
+
 export const DEFAULT_CONTROLS: VoiceControls = {
   pace: 0,
   pitchTone: 0,

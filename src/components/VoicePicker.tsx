@@ -188,19 +188,8 @@ export function VoicePicker({
           </div>
 
           {showCreator && (
-            <div
-              style={{
-                padding: 10,
-                marginBottom: 10,
-                borderRadius: 4,
-                border: '1px solid var(--accent-signal)',
-                background: 'var(--accent-signal-soft)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-primary)' }}>
+            <div className="voice-creator-box">
+              <div className="voice-creator-title">
                 Voice Design（ベースボイスなしで0からオリジナルボイスを生成）
               </div>
               <input

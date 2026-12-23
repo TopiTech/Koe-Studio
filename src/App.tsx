@@ -1,35 +1,37 @@
 import {
   AudioWaveform,
   ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Copy,
   Download,
+  Keyboard,
   Loader2,
+  MoreHorizontal,
   Package,
-  Play,
+  PanelLeftOpen,
   RotateCcw,
   Save,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Target,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_CONTROLS,
   DEFAULT_TTS_MODELS,
   EMOTION_OPTIONS,
+  QUICK_VIBES,
   ROLE_OPTIONS,
+  SAMPLE_SCRIPTS,
   VOCAL_CUES,
+  type QuickVibeOption,
 } from '../shared/catalog';
 import { buildGeminiTtsPayload, clampSlider, compileStyleInstruction } from '../shared/promptCompiler';
 import {
   cloneStability,
   DEFAULT_STABILITY,
-  MAX_STABILITY_CANDIDATES,
-  MAX_STABILITY_SEED,
   resolveStabilityRuntime,
 } from '../shared/stability';
 import type {
@@ -41,14 +43,23 @@ import type {
   TakeRecord,
   TtsModelOption,
   VoiceControls,
+  VoiceFingerprint,
   VoicePreset,
 } from '../shared/types';
 import { api } from './api';
 import { DatasetExportDialog } from './components/DatasetExportDialog';
 import { DatasetJobsPanel } from './components/DatasetJobsPanel';
 import { PresetSidebar } from './components/PresetSidebar';
+import { ProStudioPanel } from './components/ProStudioPanel';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { TakeHistoryPanel } from './components/TakeHistoryPanel';
 import { VoicePicker } from './components/VoicePicker';
 import { WaveformPlayer } from './components/WaveformPlayer';
+import {
+  formatSampleScript,
+  getActiveProSettingLabels,
+  sanitizeDownloadFilename,
+} from './utils/studioHelpers';
 
 const PACE_LABELS = ['とてもゆっくり', 'ゆっくり', '標準', 'やや速め', '早口'];
 const TONE_LABELS = ['深く落ち着いた', 'やや低め', '自然', '明るい', '華やか'];
@@ -56,13 +67,14 @@ const ENERGY_LABELS = ['ささやき', '静か', '標準', '張りがある', '�
 const EXPR_LABELS = ['淡々・フラット', '控えめ', '自然', '表現豊か', 'ドラマチック'];
 const INTIMACY_LABELS = ['マイク近く・親密', 'スタジオ標準', '会場アナウンス'];
 const MAX_IMPORT_JSON_BYTES = 4 * 1024 * 1024;
+const STORAGE_KEY_UI_MODE = 'koe-studio:ui-mode';
 
-function sanitizeDownloadFilename(name: string, fallback = 'audio'): string {
-  const cleaned = name
-    .replace(/[^\w\u3040-\u30ff\u4e00-\u9faf-]+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return cleaned || fallback;
+function loadInitialProMode(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEY_UI_MODE) === 'pro';
+  } catch {
+    return false;
+  }
 }
 
 function createBlankDraft(defaultModel: string): Omit<VoicePreset, 'id' | 'createdAt' | 'updatedAt'> {
@@ -108,7 +120,19 @@ function toDraft(preset: VoicePreset): Omit<VoicePreset, 'id' | 'createdAt' | 'u
   };
 }
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
 export function App() {
+  const [proMode, setProMode] = useState<boolean>(loadInitialProMode);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [metaExpanded, setMetaExpanded] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [editorMenuOpen, setEditorMenuOpen] = useState(false);
+  const [sampleMenuOpen, setSampleMenuOpen] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+
   const [models, setModels] = useState<TtsModelOption[]>(DEFAULT_TTS_MODELS);
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
   const [hasFfmpeg, setHasFfmpeg] = useState(false);
@@ -131,8 +155,13 @@ export function App() {
     audioUrl: string;
     title: string;
     subtitle: string;
+    fingerprint?: VoiceFingerprint | null;
   } | null>(null);
   const [autoPlayKey, setAutoPlayKey] = useState(0);
+  const [togglePlaySignal, setTogglePlaySignal] = useState(0);
+
+  const [compareAId, setCompareAId] = useState<string | null>(null);
+  const [compareBId, setCompareBId] = useState<string | null>(null);
 
   const [generating, setGenerating] = useState(false);
   const [auditioningVoice, setAuditioningVoice] = useState<string | null>(null);
@@ -141,16 +170,19 @@ export function App() {
   const [deletingTakeId, setDeletingTakeId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [showInspector, setShowInspector] = useState(false);
 
   const scriptRef = useRef<HTMLTextAreaElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const generateAbortRef = useRef<AbortController | null>(null);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const editorMenuRef = useRef<HTMLDivElement | null>(null);
+  const sampleMenuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const busyFavoriteIdsRef = useRef(new Set<string>());
   const activePresetIdRef = useRef<string | null>(activePresetId);
   activePresetIdRef.current = activePresetId;
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -159,15 +191,65 @@ export function App() {
       toastTimerRef.current = null;
       setToast(null);
     }, 2600);
-  };
+  }, []);
+
+  const setProModePersist = useCallback(
+    (next: boolean, notify = false) => {
+      setProMode(next);
+      try {
+        localStorage.setItem(STORAGE_KEY_UI_MODE, next ? 'pro' : 'standard');
+      } catch {
+        // Ignore storage quota errors
+      }
+      if (notify) {
+        showToast(next ? 'プロモードに切り替えました' : '標準モードに切り替えました');
+      }
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      generateAbortRef.current?.abort();
     };
   }, []);
+
+  // Close popovers on outside click / Escape
+  useEffect(() => {
+    const hasOpenMenu = headerMenuOpen || editorMenuOpen || sampleMenuOpen;
+    if (!hasOpenMenu) return;
+
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (headerMenuOpen && headerMenuRef.current && !headerMenuRef.current.contains(target)) {
+        setHeaderMenuOpen(false);
+      }
+      if (editorMenuOpen && editorMenuRef.current && !editorMenuRef.current.contains(target)) {
+        setEditorMenuOpen(false);
+      }
+      if (sampleMenuOpen && sampleMenuRef.current && !sampleMenuRef.current.contains(target)) {
+        setSampleMenuOpen(false);
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHeaderMenuOpen(false);
+        setEditorMenuOpen(false);
+        setSampleMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [headerMenuOpen, editorMenuOpen, sampleMenuOpen]);
 
   // Initial load
   useEffect(() => {
@@ -272,6 +354,7 @@ export function App() {
       audioUrl: `/api/datasets/${encodeURIComponent(jobId)}/wav/${encodeURIComponent(utteranceId)}`,
       title: `${jobName} — ${utteranceId}`,
       subtitle: text,
+      fingerprint: null,
     });
     setAutoPlayKey((k) => k + 1);
   };
@@ -281,10 +364,27 @@ export function App() {
     [presets, activePresetId]
   );
 
+  const currentModelInfo = useMemo(
+    () => models.find((m) => m.id === draft.model) || null,
+    [models, draft.model]
+  );
+
   const isDirty = useMemo(() => {
     if (!activePreset) return true;
     return JSON.stringify(toDraft(activePreset)) !== JSON.stringify(draft);
   }, [activePreset, draft]);
+
+  const activeProLabels = useMemo(
+    () =>
+      getActiveProSettingLabels({
+        mode: draft.mode,
+        controls: draft.controls,
+        useTemperature: draft.useTemperature,
+        useManualStyleOverride: draft.useManualStyleOverride,
+        speakers: draft.speakers,
+      }),
+    [draft.mode, draft.controls, draft.useTemperature, draft.useManualStyleOverride, draft.speakers]
+  );
 
   const compiledStyle = useMemo(
     () =>
@@ -334,6 +434,22 @@ export function App() {
     [draft]
   );
 
+  const compareATake = useMemo(
+    () => takes.find((t) => t.id === compareAId) || null,
+    [takes, compareAId]
+  );
+  const compareBTake = useMemo(
+    () => takes.find((t) => t.id === compareBId) || null,
+    [takes, compareBId]
+  );
+  const activeCompareSlot: 'a' | 'b' | null = previewAudio
+    ? null
+    : activeTake && activeTake.id === compareAId
+      ? 'a'
+      : activeTake && activeTake.id === compareBId
+        ? 'b'
+        : null;
+
   const updateStability = (patch: Partial<StabilitySettings>) => {
     setDraft((prev) => ({ ...prev, stability: { ...prev.stability, ...patch } }));
   };
@@ -343,6 +459,18 @@ export function App() {
       ...prev,
       controls: { ...prev.controls, ...patch },
     }));
+  };
+
+  const applyQuickVibe = (vibe: QuickVibeOption) => {
+    setDraft((prev) => ({
+      ...prev,
+      controls: {
+        ...prev.controls,
+        ...vibe.controls,
+        emotions: vibe.controls.emotions ? [...vibe.controls.emotions] : [...prev.controls.emotions],
+      },
+    }));
+    showToast(`「${vibe.label}」の方向性を適用しました`);
   };
 
   const toggleEmotion = (id: string) => {
@@ -355,18 +483,29 @@ export function App() {
     });
   };
 
-  const selectPreset = (preset: VoicePreset) => {
+  const confirmDiscardIfDirty = (targetPresetId?: string | null): boolean => {
+    if (activePreset && isDirty && targetPresetId !== activePreset.id) {
+      return window.confirm('未保存の変更があります。破棄して切り替えますか？');
+    }
+    return true;
+  };
+
+  const selectPreset = (preset: VoicePreset, skipConfirm = false) => {
+    if (!skipConfirm && !confirmDiscardIfDirty(preset.id)) return;
     setActivePresetId(preset.id);
     setDraft(toDraft(preset));
     setTagsInput(preset.tags.join(', '));
     setErrorMsg(null);
+    setEditorMenuOpen(false);
   };
 
   const handleCreateNew = () => {
+    if (!confirmDiscardIfDirty(null)) return;
     const blank = createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id);
     setActivePresetId(null);
     setDraft(blank);
     setTagsInput('');
+    setMetaExpanded(true);
     setErrorMsg(null);
   };
 
@@ -410,6 +549,7 @@ export function App() {
 
   const handleSaveAsNew = async () => {
     if (saving) return;
+    setEditorMenuOpen(false);
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -433,6 +573,7 @@ export function App() {
 
   const handleDeletePreset = async () => {
     if (!activePreset || saving) return;
+    setEditorMenuOpen(false);
     if (!window.confirm(`プリセット「${activePreset.name}」を削除しますか？`)) return;
     setSaving(true);
     const deletingId = activePreset.id;
@@ -535,6 +676,7 @@ export function App() {
   };
 
   const handleExportPresets = () => {
+    setHeaderMenuOpen(false);
     const blob = new Blob([JSON.stringify(presets, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -585,41 +727,55 @@ export function App() {
       setErrorMsg('読み上げテキストを入力してください。');
       return;
     }
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
     setGenerating(true);
     setErrorMsg(null);
     setPreviewAudio(null);
     try {
-      const res = await api.generateTts({
-        presetId: activePresetId,
-        presetName: draft.name,
-        model: draft.model,
-        mode: draft.mode,
-        voiceName: draft.voiceName,
-        speakers: draft.speakers,
-        temperature: draft.temperature,
-        useTemperature: draft.useTemperature,
-        controls: draft.controls,
-        useManualStyleOverride: draft.useManualStyleOverride,
-        manualStyleOverride: draft.manualStyleOverride,
-        script: draft.sampleText,
-        saveToHistory: true,
-        stability: draft.stability,
-      });
+      const res = await api.generateTts(
+        {
+          presetId: activePresetId,
+          presetName: draft.name,
+          model: draft.model,
+          mode: draft.mode,
+          voiceName: draft.voiceName,
+          speakers: draft.speakers,
+          temperature: draft.temperature,
+          useTemperature: draft.useTemperature,
+          controls: draft.controls,
+          useManualStyleOverride: draft.useManualStyleOverride,
+          manualStyleOverride: draft.manualStyleOverride,
+          script: draft.sampleText,
+          saveToHistory: true,
+          stability: draft.stability,
+        },
+        controller.signal
+      );
       const take = res.take;
       if (take) {
         setTakes((prev) => [take, ...prev].slice(0, 50));
         setActiveTake(take);
         setAutoPlayKey((k) => k + 1);
-        const driftNote = take.stability?.driftWarning
-          ? ' ⚠ 声質のドリフトを検知'
-          : '';
+        const driftNote = take.stability?.driftWarning ? ' ⚠ 声質のブレを検知' : '';
         showToast(`音声を生成しました (${take.durationSec.toFixed(1)}秒)${driftNote}`);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '音声生成に失敗しました');
+      if (isAbortError(err)) {
+        showToast('生成をキャンセルしました');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : '音声生成に失敗しました');
+      }
     } finally {
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+      }
       setGenerating(false);
     }
+  };
+
+  const handleCancelGenerate = () => {
+    generateAbortRef.current?.abort();
   };
 
   const handleAuditionVoice = async (voiceName: string, label?: string) => {
@@ -649,6 +805,7 @@ export function App() {
           audioUrl: res.preview.audioUrl,
           title: `ボイス試聴: ${displayLabel}`,
           subtitle: `${modelAtRequest} / ${res.preview.durationSec.toFixed(1)}秒`,
+          fingerprint: res.preview.fingerprint ?? null,
         });
         setAutoPlayKey((k) => k + 1);
       }
@@ -693,6 +850,7 @@ export function App() {
           audioUrl: res.sampleAudioUrl,
           title: `新規カスタムボイス: ${res.voice.displayName}`,
           subtitle: `${res.voice.id} / Voice Design`,
+          fingerprint: null,
         });
         setAutoPlayKey((k) => k + 1);
       }
@@ -737,12 +895,41 @@ export function App() {
         setActiveTake((curr) => (curr?.id === id ? next[0] || null : curr));
         return next;
       });
+      setCompareAId((curr) => (curr === id ? null : curr));
+      setCompareBId((curr) => (curr === id ? null : curr));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '履歴の削除に失敗しました');
     } finally {
       setDeletingTakeId((curr) => (curr === id ? null : curr));
     }
   };
+
+  const handleToggleCompare = (slot: 'a' | 'b', takeId: string) => {
+    if (slot === 'a') {
+      setCompareAId((prev) => {
+        if (prev === takeId) return null;
+        if (compareBId === takeId) setCompareBId(null);
+        return takeId;
+      });
+    } else {
+      setCompareBId((prev) => {
+        if (prev === takeId) return null;
+        if (compareAId === takeId) setCompareAId(null);
+        return takeId;
+      });
+    }
+  };
+
+  const handleSelectCompareSlot = useCallback(
+    (slot: 'a' | 'b') => {
+      const target = slot === 'a' ? compareATake : compareBTake;
+      if (!target) return;
+      setPreviewAudio(null);
+      setActiveTake(target);
+      setAutoPlayKey((k) => k + 1);
+    },
+    [compareATake, compareBTake]
+  );
 
   const insertCueAtCursor = (tag: string) => {
     const el = scriptRef.current;
@@ -774,77 +961,284 @@ export function App() {
     });
   };
 
+  const handleApplySampleScript = (template: string) => {
+    const text = formatSampleScript(
+      template,
+      draft.speakers[0]?.label,
+      draft.speakers[1]?.label
+    );
+    setDraft((prev) => ({ ...prev, sampleText: text }));
+    setSampleMenuOpen(false);
+    showToast('サンプル台本を入力しました');
+  };
+
+  // Global keyboard shortcuts
+  const shortcutStateRef = useRef({
+    handleGenerate,
+    handleSave,
+    handleSelectCompareSlot,
+    proMode,
+    setProModePersist,
+    hasCompareA: Boolean(compareATake),
+    hasCompareB: Boolean(compareBTake),
+    showModal: showDatasetDialog || showShortcuts,
+  });
+  shortcutStateRef.current = {
+    handleGenerate,
+    handleSave,
+    handleSelectCompareSlot,
+    proMode,
+    setProModePersist,
+    hasCompareA: Boolean(compareATake),
+    hasCompareB: Boolean(compareBTake),
+    showModal: showDatasetDialog || showShortcuts,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const state = shortcutStateRef.current;
+      const isMod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (isMod && key === 's') {
+        e.preventDefault();
+        void state.handleSave();
+        return;
+      }
+
+      if (isMod && e.key === 'Enter' && !state.showModal) {
+        e.preventDefault();
+        void state.handleGenerate();
+        return;
+      }
+
+      if (e.altKey && !isMod && key === 'p') {
+        e.preventDefault();
+        state.setProModePersist(!state.proMode, true);
+        return;
+      }
+
+      if (e.altKey && !isMod && key === 'a' && state.hasCompareA) {
+        e.preventDefault();
+        state.handleSelectCompareSlot('a');
+        return;
+      }
+
+      if (e.altKey && !isMod && key === 'b' && state.hasCompareB) {
+        e.preventDefault();
+        state.handleSelectCompareSlot('b');
+        return;
+      }
+
+      if (e.key === ' ' && !isMod && !e.altKey && !state.showModal) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        const isEditable =
+          tag === 'input' ||
+          tag === 'textarea' ||
+          tag === 'select' ||
+          tag === 'button' ||
+          tag === 'a' ||
+          Boolean(target?.isContentEditable);
+        if (!isEditable) {
+          e.preventDefault();
+          setTogglePlaySignal((s) => s + 1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const currentPlayer = previewAudio
     ? {
         audioUrl: previewAudio.audioUrl,
         title: previewAudio.title,
         subtitle: previewAudio.subtitle,
         downloadName: 'voice-preview.wav',
+        fingerprint: previewAudio.fingerprint ?? null,
       }
     : activeTake
       ? {
           audioUrl: activeTake.audioUrl,
           title: activeTake.presetName,
-          subtitle: `${activeTake.voiceSummary} / ${activeTake.model}${activeTake.temperature !== null ? ` / T=${activeTake.temperature.toFixed(2)}` : ''}`,
+          subtitle: proMode
+            ? `${activeTake.voiceSummary} / ${activeTake.model}${activeTake.temperature !== null ? ` / T=${activeTake.temperature.toFixed(2)}` : ''}`
+            : `${activeTake.voiceSummary} · ${activeTake.durationSec.toFixed(1)}s`,
           downloadName: `${sanitizeDownloadFilename(activeTake.presetName, 'take')}-${activeTake.id}.wav`,
+          fingerprint: activeTake.fingerprint ?? null,
         }
       : {
           audioUrl: null,
           title: '再生待機中',
-          subtitle: '右の「音声を生成」を押すとここに波形が表示されます',
+          subtitle: '「音声を生成」を押すと波形が表示されます',
           downloadName: 'gemini-tts.wav',
+          fingerprint: null,
         };
 
+  const analyzerCompareTake =
+    activeCompareSlot === 'a'
+      ? compareBTake
+      : activeCompareSlot === 'b'
+        ? compareATake
+        : compareBTake && compareBTake.id !== activeTake?.id
+          ? compareBTake
+          : null;
+  const analyzerCompareLabel =
+    analyzerCompareTake && compareATake?.id === analyzerCompareTake.id
+      ? '比較 A'
+      : analyzerCompareTake && compareBTake?.id === analyzerCompareTake.id
+        ? '比較 B'
+        : null;
+
+  const availableSamples = useMemo(
+    () => SAMPLE_SCRIPTS.filter((s) => s.mode === draft.mode),
+    [draft.mode]
+  );
+
+  const metaSummaryText = useMemo(() => {
+    const parts: string[] = [];
+    if (draft.description.trim()) parts.push(draft.description.trim());
+    if (draft.tags.length > 0) parts.push(draft.tags.map((t) => `#${t}`).join(' '));
+    return parts.join(' — ');
+  }, [draft.description, draft.tags]);
+
   return (
-    <div className="studio-shell">
+    <div className={`studio-shell ${proMode ? 'is-pro' : ''}`}>
       <header className="studio-header">
         <div className="brand">
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon sidebar-expand-btn"
+              onClick={() => setSidebarCollapsed(false)}
+              title="プリセット一覧を開く"
+              aria-label="プリセット一覧を開く"
+            >
+              <PanelLeftOpen size={15} />
+            </button>
+          )}
           <div className="brand-mark">
-            <AudioWaveform size={17} />
+            <AudioWaveform size={16} />
           </div>
-          <div>
+          <div className="brand-copy">
             <h1 className="brand-title">声研究 Studio</h1>
-            <div className="brand-sub">Gemini TTS ボイスプリセット・ワークベンチ</div>
           </div>
         </div>
 
         <div className="header-controls">
-          <div className="model-select-wrap">
-            <span className="model-select-label">モデル</span>
-            <select
-              className="model-select"
-              value={draft.model}
-              onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
+          <div className="mode-switch" role="group" aria-label="表示モード切替">
+            <button
+              type="button"
+              className={!proMode ? 'active' : ''}
+              aria-pressed={!proMode}
+              onClick={() => setProModePersist(false, true)}
+              title="基本操作だけのシンプルな画面 (Alt+P)"
             >
-              {!models.some((m) => m.id === draft.model) && (
-                <option value={draft.model}>{draft.model} (カスタム)</option>
-              )}
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName} ({m.badge})
-                </option>
-              ))}
-            </select>
+              標準
+            </button>
+            <button
+              type="button"
+              className={proMode ? 'active pro' : ''}
+              aria-pressed={proMode}
+              onClick={() => setProModePersist(true, true)}
+              title="詳細パラメータ・API・声紋分析を表示 (Alt+P)"
+            >
+              プロ
+            </button>
           </div>
 
-          <span className={`status-pill ${hasApiKey ? 'ok' : 'err'}`}>
+          {proMode ? (
+            <div className="model-select-wrap">
+              <span className="model-select-label">モデル</span>
+              <select
+                className="model-select"
+                value={draft.model}
+                onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
+              >
+                {!models.some((m) => m.id === draft.model) && (
+                  <option value={draft.model}>{draft.model} (カスタム)</option>
+                )}
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName} ({m.badge})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="model-chip"
+              onClick={() => setProModePersist(true, true)}
+              title="クリックしてプロモードでモデルを変更"
+            >
+              {currentModelInfo?.displayName || draft.model}
+            </button>
+          )}
+
+          <span
+            className={`status-pill ${hasApiKey ? 'ok' : 'err'}`}
+            title={hasApiKey ? 'APIキー接続済' : 'APIキー未設定'}
+          >
             <span className="status-dot" />
-            {hasApiKey === null ? '確認中...' : hasApiKey ? 'APIキー接続済' : 'APIキー未設定'}
+            <span className="status-text">
+              {hasApiKey === null ? '確認中' : hasApiKey ? '接続済' : '未設定'}
+            </span>
           </span>
 
-          <button type="button" className="btn btn-sm" onClick={handleExportPresets} title="全プリセットをJSONで保存">
-            <Download size={13} />
-            書き出し
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => importInputRef.current?.click()}
-            title="JSONからプリセットを読み込む"
-          >
-            <Upload size={13} />
-            読み込み
-          </button>
+          <div className="menu-anchor" ref={headerMenuRef}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={() => setHeaderMenuOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={headerMenuOpen}
+              aria-label="その他メニュー"
+              title="書き出し・読み込み・ショートカット"
+            >
+              <MoreHorizontal size={16} />
+            </button>
+            {headerMenuOpen && (
+              <div className="popover-menu right" role="menu">
+                <button
+                  type="button"
+                  className="popover-item"
+                  role="menuitem"
+                  onClick={handleExportPresets}
+                >
+                  <Download size={14} />
+                  プリセットを書き出し (JSON)
+                </button>
+                <button
+                  type="button"
+                  className="popover-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    importInputRef.current?.click();
+                  }}
+                >
+                  <Upload size={14} />
+                  プリセットを読み込み (JSON)
+                </button>
+                <div className="popover-sep" />
+                <button
+                  type="button"
+                  className="popover-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    setShowShortcuts(true);
+                  }}
+                >
+                  <Keyboard size={14} />
+                  キーボードショートカット
+                </button>
+              </div>
+            )}
+          </div>
+
           <input
             ref={importInputRef}
             type="file"
@@ -855,40 +1249,49 @@ export function App() {
         </div>
       </header>
 
-      <main className="workbench">
+      <main className={`workbench ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         {/* Left Pane: Preset Shelf */}
-        <PresetSidebar
-          presets={presets}
-          activePresetId={activePresetId}
-          onSelect={selectPreset}
-          onCreateNew={handleCreateNew}
-          onToggleFavorite={handleToggleFavorite}
-        />
+        {!sidebarCollapsed && (
+          <PresetSidebar
+            presets={presets}
+            activePresetId={activePresetId}
+            proMode={proMode}
+            onSelect={(p) => selectPreset(p)}
+            onCreateNew={handleCreateNew}
+            onToggleFavorite={handleToggleFavorite}
+            onCollapse={() => setSidebarCollapsed(true)}
+          />
+        )}
 
         {/* Center Pane: Voice Parameter Console */}
         <section className="pane editor-pane">
           <div className="editor-bar">
-            <input
-              type="text"
-              className="preset-name-input"
-              value={draft.name}
-              onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
-              placeholder="プリセット名を入力"
-              aria-label="プリセット名"
-            />
+            <div className="preset-name-wrap">
+              <input
+                type="text"
+                className="preset-name-input"
+                value={draft.name}
+                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                placeholder="プリセット名を入力"
+                aria-label="プリセット名"
+              />
+              {isDirty && (
+                <span className="dirty-dot" title="未保存の変更があります" aria-label="未保存" />
+              )}
+            </div>
 
             <div className="editor-actions">
-              {isDirty && <span className="badge badge-warn">未保存の変更</span>}
-              <button type="button" className="btn btn-primary btn-sm" onClick={handleSave} disabled={saving}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSave}
+                disabled={saving}
+                title="保存 (Ctrl+S)"
+              >
                 <Save size={13} />
                 {activePresetId ? '保存' : '新規保存'}
               </button>
-              {activePresetId && (
-                <button type="button" className="btn btn-sm" onClick={handleSaveAsNew} disabled={saving} title="現在の設定で新しいプリセットを作成">
-                  <Copy size={13} />
-                  別名保存
-                </button>
-              )}
+
               <button
                 type="button"
                 className="btn btn-sm"
@@ -899,74 +1302,124 @@ export function App() {
                     ? 'データセット出力は1話者プリセットのみ対応しています'
                     : !activePreset || isDirty
                       ? '先にプリセットを保存してください'
-                      : 'このプリセットから学習用データセットを生成・出力'
+                      : '学習用データセットを生成・出力'
                 }
               >
                 <Package size={13} />
-                データセット出力
+                データセット
               </button>
-              {activePreset && isDirty && (
+
+              <div className="menu-anchor" ref={editorMenuRef}>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm touch-icon-button"
-                  onClick={() => selectPreset(activePreset)}
-                  title="保存済みの状態に戻す"
+                  className="btn btn-ghost btn-icon touch-icon-button"
+                  onClick={() => setEditorMenuOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={editorMenuOpen}
+                  aria-label="プリセット操作メニュー"
+                  title="別名保存・元に戻す・削除"
                 >
-                  <RotateCcw size={13} />
+                  <MoreHorizontal size={15} />
                 </button>
-              )}
-              {activePreset && (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm touch-icon-button"
-                  onClick={handleDeletePreset}
-                  disabled={saving}
-                  title="このプリセットを削除"
-                >
-                  <Trash2 size={13} />
-                </button>
-              )}
+                {editorMenuOpen && (
+                  <div className="popover-menu right" role="menu">
+                    <button
+                      type="button"
+                      className="popover-item"
+                      role="menuitem"
+                      disabled={saving}
+                      onClick={handleSaveAsNew}
+                    >
+                      <Copy size={14} />
+                      別名保存（コピー）
+                    </button>
+                    {activePreset && isDirty && (
+                      <button
+                        type="button"
+                        className="popover-item"
+                        role="menuitem"
+                        onClick={() => selectPreset(activePreset, true)}
+                      >
+                        <RotateCcw size={14} />
+                        保存済みの状態に戻す
+                      </button>
+                    )}
+                    {activePreset && (
+                      <>
+                        <div className="popover-sep" />
+                        <button
+                          type="button"
+                          className="popover-item danger"
+                          role="menuitem"
+                          disabled={saving}
+                          onClick={handleDeletePreset}
+                        >
+                          <Trash2 size={14} />
+                          このプリセットを削除
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="pane-scroll">
-            {/* Metadata */}
-            <div className="section-block">
-              <div className="field-grid-2">
-                <div>
-                  <label className="field-label" htmlFor="preset-desc">
-                    メモ・用途
-                  </label>
-                  <input
-                    id="preset-desc"
-                    type="text"
-                    className="text-input"
-                    placeholder="例: 朝のニュース向け・明瞭なトーン"
-                    value={draft.description}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
-                  />
+          <div className="pane-scroll console-scroll">
+            {/* Collapsible Metadata Strip */}
+            <div className="meta-strip">
+              <button
+                type="button"
+                className="meta-toggle"
+                onClick={() => setMetaExpanded((v) => !v)}
+                aria-expanded={metaExpanded}
+              >
+                {metaExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span className="meta-toggle-label">メモ・タグ</span>
+                {!metaExpanded && (
+                  <span className="meta-toggle-summary">
+                    {metaSummaryText || '用途や検索用タグを追加'}
+                  </span>
+                )}
+              </button>
+
+              {metaExpanded && (
+                <div className="field-grid-2 meta-fields">
+                  <div>
+                    <label className="field-label" htmlFor="preset-desc">
+                      メモ・用途
+                    </label>
+                    <input
+                      id="preset-desc"
+                      type="text"
+                      className="text-input"
+                      placeholder="例: 朝のニュース向け・明瞭なトーン"
+                      value={draft.description}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="preset-tags">
+                      タグ（カンマ区切り）
+                    </label>
+                    <input
+                      id="preset-tags"
+                      type="text"
+                      className="text-input"
+                      placeholder="例: ナレーション, 落ち着き"
+                      value={tagsInput}
+                      onChange={(e) => {
+                        setTagsInput(e.target.value);
+                        setDraft((prev) => ({ ...prev, tags: parseTags(e.target.value) }));
+                      }}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="field-label" htmlFor="preset-tags">
-                    タグ（カンマ区切り）
-                  </label>
-                  <input
-                    id="preset-tags"
-                    type="text"
-                    className="text-input"
-                    placeholder="例: ナレーション, 落ち着き"
-                    value={tagsInput}
-                    onChange={(e) => {
-                      setTagsInput(e.target.value);
-                      setDraft((prev) => ({ ...prev, tags: parseTags(e.target.value) }));
-                    }}
-                  />
-                </div>
-              </div>
+              )}
             </div>
 
-            {/* Speaker Mode & Base Voice */}
-            <div className="section-block">
+            {/* Section: Base Voice */}
+            <div className="console-section">
               <div className="section-head">
                 <h3 className="section-title">ベースボイス</h3>
                 <div className="segmented" role="group" aria-label="話者モード">
@@ -975,14 +1428,14 @@ export function App() {
                     className={draft.mode === 'single' ? 'active' : ''}
                     onClick={() => handleModeChange('single')}
                   >
-                    1話者 (Single)
+                    1話者
                   </button>
                   <button
                     type="button"
                     className={draft.mode === 'multi' ? 'active' : ''}
                     onClick={() => handleModeChange('multi')}
                   >
-                    2話者対談 (Multi)
+                    2話者対談
                   </button>
                 </div>
               </div>
@@ -999,10 +1452,10 @@ export function App() {
                   designingVoice={designingVoice}
                 />
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="speaker-stack">
                   {draft.speakers.slice(0, 2).map((speaker, idx) => (
                     <div key={speaker.id} className="speaker-box">
-                      <div className="field-grid-2">
+                      <div className={proMode ? 'field-grid-2' : ''}>
                         <div>
                           <label className="field-label">話者{idx + 1} の名前（台本と一致）</label>
                           <input
@@ -1010,44 +1463,48 @@ export function App() {
                             className="text-input"
                             value={speaker.label}
                             onChange={(e) =>
-                              setDraft((prev) => {
-                                const next = prev.speakers.map((s, i) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                speakers: prev.speakers.map((s, i) =>
                                   i === idx ? { ...s, label: e.target.value } : s
-                                );
-                                return { ...prev, speakers: next };
-                              })
+                                ),
+                              }))
                             }
                           />
                         </div>
-                        <div>
-                          <label className="field-label">この話者の演出メモ</label>
-                          <input
-                            type="text"
-                            className="text-input"
-                            placeholder="例: 明るく軽快に"
-                            value={speaker.styleNote}
-                            onChange={(e) =>
-                              setDraft((prev) => {
-                                const next = prev.speakers.map((s, i) =>
-                                  i === idx ? { ...s, styleNote: e.target.value } : s
-                                );
-                                return { ...prev, speakers: next };
-                              })
-                            }
-                          />
-                        </div>
+                        {proMode && (
+                          <div>
+                            <label className="field-label">
+                              演出メモ <span className="pro-inline-mark">PRO</span>
+                            </label>
+                            <input
+                              type="text"
+                              className="text-input"
+                              placeholder="例: 明るく軽快に"
+                              value={speaker.styleNote}
+                              onChange={(e) =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  speakers: prev.speakers.map((s, i) =>
+                                    i === idx ? { ...s, styleNote: e.target.value } : s
+                                  ),
+                                }))
+                              }
+                            />
+                          </div>
+                        )}
                       </div>
                       <VoicePicker
                         compactLabel={`話者${idx + 1}`}
                         selectedVoice={speaker.voiceName}
                         customVoices={customVoices}
                         onSelectVoice={(voiceName) =>
-                          setDraft((prev) => {
-                            const next = prev.speakers.map((s, i) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            speakers: prev.speakers.map((s, i) =>
                               i === idx ? { ...s, voiceName } : s
-                            );
-                            return { ...prev, speakers: next };
-                          })
+                            ),
+                          }))
                         }
                         onAuditionVoice={handleAuditionVoice}
                         onDesignVoice={(name, prompt) => handleDesignVoice(name, prompt, idx)}
@@ -1061,17 +1518,38 @@ export function App() {
               )}
             </div>
 
-            {/* Intuitive Voice Sliders */}
-            <div className="section-block">
+            {/* Section: Voice Tuning */}
+            <div className="console-section">
               <div className="section-head">
-                <h3 className="section-title">声のチューニング（直感スライダー）</h3>
+                <h3 className="section-title">声のチューニング</h3>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => updateControls({ pace: 0, pitchTone: 0, energy: 0, expressiveness: 0, intimacy: 0 })}
+                  onClick={() =>
+                    updateControls({
+                      pace: 0,
+                      pitchTone: 0,
+                      energy: 0,
+                      ...(proMode ? { expressiveness: 0, intimacy: 0 } : {}),
+                    })
+                  }
                 >
-                  中央にリセット
+                  標準に戻す
                 </button>
+              </div>
+
+              <div className="vibe-row" aria-label="クイック雰囲気プリセット">
+                {QUICK_VIBES.map((vibe) => (
+                  <button
+                    key={vibe.id}
+                    type="button"
+                    className="vibe-chip"
+                    onClick={() => applyQuickVibe(vibe)}
+                    title={vibe.description}
+                  >
+                    {vibe.label}
+                  </button>
+                ))}
               </div>
 
               <div className="fader-list">
@@ -1086,7 +1564,7 @@ export function App() {
                     <span className="fader-end">ゆっくり</span>
                     <input
                       type="range"
-                      className="studio-range"
+                      className="studio-range has-center"
                       min={-2}
                       max={2}
                       step={1}
@@ -1108,7 +1586,7 @@ export function App() {
                     <span className="fader-end">深く低い</span>
                     <input
                       type="range"
-                      className="studio-range"
+                      className="studio-range has-center"
                       min={-2}
                       max={2}
                       step={1}
@@ -1130,7 +1608,7 @@ export function App() {
                     <span className="fader-end">ささやき</span>
                     <input
                       type="range"
-                      className="studio-range"
+                      className="studio-range has-center"
                       min={-2}
                       max={2}
                       step={1}
@@ -1141,61 +1619,80 @@ export function App() {
                   </div>
                 </div>
 
-                <div className="fader-row">
-                  <div className="fader-top">
-                    <span className="fader-label">抑揚・感情の振れ幅</span>
-                    <span className="fader-readout">
-                      {EXPR_LABELS[clampSlider(draft.controls.expressiveness, -2, 2) + 2]}
-                    </span>
-                  </div>
-                  <div className="fader-track-wrap">
-                    <span className="fader-end">淡々</span>
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={-2}
-                      max={2}
-                      step={1}
-                      value={draft.controls.expressiveness}
-                      onChange={(e) => updateControls({ expressiveness: Number(e.target.value) })}
-                    />
-                    <span className="fader-end right">ドラマチック</span>
-                  </div>
-                </div>
+                {proMode && (
+                  <>
+                    <div className="fader-row is-pro-field">
+                      <div className="fader-top">
+                        <span className="fader-label">
+                          抑揚・感情の振れ幅 <span className="pro-inline-mark">PRO</span>
+                        </span>
+                        <span className="fader-readout">
+                          {EXPR_LABELS[clampSlider(draft.controls.expressiveness, -2, 2) + 2]}
+                        </span>
+                      </div>
+                      <div className="fader-track-wrap">
+                        <span className="fader-end">淡々</span>
+                        <input
+                          type="range"
+                          className="studio-range has-center"
+                          min={-2}
+                          max={2}
+                          step={1}
+                          value={draft.controls.expressiveness}
+                          onChange={(e) =>
+                            updateControls({ expressiveness: Number(e.target.value) })
+                          }
+                        />
+                        <span className="fader-end right">ドラマチック</span>
+                      </div>
+                    </div>
 
-                <div className="fader-row">
-                  <div className="fader-top">
-                    <span className="fader-label">マイク距離感・空気感</span>
-                    <span className="fader-readout">
-                      {INTIMACY_LABELS[clampSlider(draft.controls.intimacy, -1, 1) + 1]}
-                    </span>
-                  </div>
-                  <div className="fader-track-wrap">
-                    <span className="fader-end">親密・近接</span>
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={-1}
-                      max={1}
-                      step={1}
-                      value={draft.controls.intimacy}
-                      onChange={(e) => updateControls({ intimacy: Number(e.target.value) })}
-                    />
-                    <span className="fader-end right">会場・広がり</span>
-                  </div>
-                </div>
+                    <div className="fader-row is-pro-field">
+                      <div className="fader-top">
+                        <span className="fader-label">
+                          マイク距離感・空気感 <span className="pro-inline-mark">PRO</span>
+                        </span>
+                        <span className="fader-readout">
+                          {INTIMACY_LABELS[clampSlider(draft.controls.intimacy, -1, 1) + 1]}
+                        </span>
+                      </div>
+                      <div className="fader-track-wrap">
+                        <span className="fader-end">親密・近接</span>
+                        <input
+                          type="range"
+                          className="studio-range has-center"
+                          min={-1}
+                          max={1}
+                          step={1}
+                          value={draft.controls.intimacy}
+                          onChange={(e) => updateControls({ intimacy: Number(e.target.value) })}
+                        />
+                        <span className="fader-end right">会場・広がり</span>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
+
+              {!proMode && activeProLabels.length > 0 && (
+                <button
+                  type="button"
+                  className="pro-notice-link"
+                  onClick={() => setProModePersist(true, true)}
+                >
+                  プロ詳細設定が適用中: {activeProLabels.join('・')} — 編集するにはプロモードへ
+                </button>
+              )}
             </div>
 
-            {/* Emotion & Role Chips */}
-            <div className="section-block">
+            {/* Section: Emotion & Style */}
+            <div className="console-section">
               <div className="section-head">
-                <h3 className="section-title">感情・キャラクター演出</h3>
+                <h3 className="section-title">感情・スタイル</h3>
                 <span className="section-hint">複数選択可</span>
               </div>
 
-              <div className="field-label">感情・ムード</div>
-              <div className="category-chips" style={{ marginBottom: 14 }}>
+              <div className="category-chips">
                 {EMOTION_OPTIONS.map((opt) => {
                   const selected = draft.controls.emotions.includes(opt.id);
                   return (
@@ -1211,37 +1708,44 @@ export function App() {
                 })}
               </div>
 
-              <div className="field-label">話し方の役割（ロール）</div>
-              <div className="category-chips" style={{ marginBottom: 14 }}>
-                {ROLE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id || 'none'}
-                    type="button"
-                    className={`chip ${draft.controls.role === opt.id ? 'selected' : ''}`}
-                    onClick={() => updateControls({ role: opt.id })}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="field-grid-2">
+              <div className={proMode ? 'field-grid-2' : 'field-grid-role'}>
                 <div>
-                  <label className="field-label" htmlFor="accent-input">
-                    アクセント・話し方の癖
+                  <label className="field-label" htmlFor="role-select">
+                    話し方の役割（ロール）
                   </label>
-                  <input
-                    id="accent-input"
-                    type="text"
+                  <select
+                    id="role-select"
                     className="text-input"
-                    placeholder="例: 関西風、少し英語なまり"
-                    value={draft.controls.accent}
-                    onChange={(e) => updateControls({ accent: e.target.value })}
-                  />
+                    value={draft.controls.role}
+                    onChange={(e) => updateControls({ role: e.target.value })}
+                  >
+                    {ROLE_OPTIONS.map((opt) => (
+                      <option key={opt.id || 'none'} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <div>
+
+                {proMode && (
+                  <div>
+                    <label className="field-label" htmlFor="accent-input">
+                      アクセント・話し方の癖 <span className="pro-inline-mark">PRO</span>
+                    </label>
+                    <input
+                      id="accent-input"
+                      type="text"
+                      className="text-input"
+                      placeholder="例: 関西風、少し英語なまり"
+                      value={draft.controls.accent}
+                      onChange={(e) => updateControls({ accent: e.target.value })}
+                    />
+                  </div>
+                )}
+
+                <div className={proMode ? 'span-full' : ''}>
                   <label className="field-label" htmlFor="custom-style-input">
-                    追加のディレクション（自由記述）
+                    演出ディレクション（自由記述）
                   </label>
                   <input
                     id="custom-style-input"
@@ -1255,338 +1759,119 @@ export function App() {
               </div>
             </div>
 
-            {/* Temperature & Inspector */}
-            <div className="section-block">
-              <div className="section-head">
-                <h3 className="section-title">Temperature（表現のゆらぎ）</h3>
-                <label className="inline-check temperature-toggle" style={{ gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.useTemperature}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, useTemperature: e.target.checked }))}
-                  />
-                  APIに送信する
-                </label>
-              </div>
-
-              <div className="fader-row" style={{ opacity: draft.useTemperature ? 1 : 0.45 }}>
-                <div className="fader-top">
-                  <span className="section-hint">
-                    低いほど安定・再現性が高く、高いほど感情の揺らぎが増えます（推奨: 0.50〜1.00）
-                  </span>
-                  <span className="fader-readout mono">{draft.temperature.toFixed(2)}</span>
-                </div>
-                <div className="fader-track-wrap">
-                  <span className="fader-end mono">0.00</span>
-                  <input
-                    type="range"
-                    className="studio-range"
-                    min={0}
-                    max={2}
-                    step={0.05}
-                    disabled={!draft.useTemperature}
-                    value={draft.temperature}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, temperature: Number(e.target.value) }))}
-                  />
-                  <span className="fader-end right mono">2.00</span>
-                </div>
-              </div>
-
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-seam)' }}>
-                <div className="manual-style-head">
-                  <label className="manual-style-toggle">
-                    <input
-                      type="checkbox"
-                      checked={draft.useManualStyleOverride}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          useManualStyleOverride: e.target.checked,
-                          manualStyleOverride: prev.manualStyleOverride || compiledStyle,
-                        }))
-                      }
-                    />
-                    演出プロンプトを手動で直接上書きする
-                  </label>
+            {/* Section: Standard Stability Strip OR Pro Studio Console */}
+            <div className="console-section console-section-last">
+              {!proMode ? (
+                <div className="simple-stability-strip">
+                  <div className="simple-stability-main">
+                    <label className="toggle-switch">
+                      <input
+                        type="checkbox"
+                        checked={draft.stability.enabled}
+                        onChange={(e) => updateStability({ enabled: e.target.checked })}
+                      />
+                      <span className="toggle-track" aria-hidden="true" />
+                      <span className="toggle-text strong">声質を安定化</span>
+                    </label>
+                    <span className="section-hint">
+                      {draft.stability.enabled
+                        ? draft.stability.anchorFingerprint
+                          ? 'アンカー固定済みで同じ声質を再現します'
+                          : 'シード固定・音量統一・候補選抜がオンです'
+                        : 'オフ（より自由な表現になります）'}
+                    </span>
+                    {draft.stability.enabled && draft.stability.anchorFingerprint && (
+                      <span className="badge badge-accent">
+                        <ShieldCheck size={11} /> 基準固定
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => setShowInspector((v) => !v)}
+                    onClick={() => setProModePersist(true, true)}
                   >
-                    {showInspector ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                    送信ペイロード確認
+                    プロモードで詳細調整
                   </button>
                 </div>
-
-                {draft.useManualStyleOverride ? (
-                  <textarea
-                    className="text-area mono"
-                    style={{ marginTop: 8, minHeight: 72, fontSize: 12 }}
-                    value={draft.manualStyleOverride}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, manualStyleOverride: e.target.value }))
-                    }
-                    placeholder="Gemini TTS に渡すスタイル指示を直接入力"
-                  />
-                ) : (
-                  <div className="compiled-preview">{compiledStyle}</div>
-                )}
-
-                {showInspector && (
-                  <pre className="compiled-preview" style={{ maxHeight: 220, overflow: 'auto' }}>
-                    {compiledPayloadPreview}
-                  </pre>
-                )}
-              </div>
-            </div>
-
-            {/* Voice consistency guard */}
-            <div className="section-block">
-              <div className="section-head">
-                <h3 className="section-title">声質安定化（ブレ抑制）</h3>
-                <label className="inline-check temperature-toggle" style={{ gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.stability.enabled}
-                    onChange={(e) => updateStability({ enabled: e.target.checked })}
-                  />
-                  有効
-                </label>
-              </div>
-
-              <div className="section-hint" style={{ marginBottom: 10 }}>
-                シード固定・Temperature上限・ラウドネス統一・候補選抜・声紋アンカーで、同じプリセットから常に同じ声質を再現します。
-              </div>
-
-              <fieldset
-                disabled={!draft.stability.enabled}
-                style={{
-                  border: 0,
-                  padding: 0,
-                  margin: 0,
-                  minWidth: 0,
-                  opacity: draft.stability.enabled ? 1 : 0.45,
-                }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
-                  <span className="badge badge-accent mono">
-                    実効 T={stabilityPreview.temperature === null ? 'なし' : stabilityPreview.temperature.toFixed(2)}
-                  </span>
-                  <span className="badge mono">seed {stabilityPreview.seed ?? '—'}</span>
-                  <span className="badge mono">候補 {stabilityPreview.candidates}本</span>
-                  {draft.stability.anchorFingerprint ? (
-                    <span className="badge badge-accent">
-                      <ShieldCheck size={11} /> アンカー固定済み
-                    </span>
-                  ) : (
-                    <span className="badge">アンカー未設定</span>
-                  )}
-                </div>
-
-                <div className="field-grid-2">
-                  <div>
-                    <label className="field-label" htmlFor="stability-candidates">
-                      候補数（ベスト・オブ・N）
-                    </label>
-                    <select
-                      id="stability-candidates"
-                      className="text-input"
-                      value={draft.stability.candidates}
-                      onChange={(e) => updateStability({ candidates: Number(e.target.value) })}
-                    >
-                      {Array.from({ length: MAX_STABILITY_CANDIDATES }, (_, i) => i + 1).map((n) => (
-                        <option key={n} value={n}>
-                          {n}本{n === 1 ? '（単発・最速）' : n === 3 ? '（推奨・中央値選抜）' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="stability-seed">
-                      固定シード（空欄でプリセットから自動導出）
-                    </label>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        id="stability-seed"
-                        type="number"
-                        min={0}
-                        max={MAX_STABILITY_SEED}
-                        step={1}
-                        className="text-input mono"
-                        placeholder={`自動: ${stabilityPreview.seed ?? ''}`}
-                        value={draft.stability.seed === null ? '' : String(draft.stability.seed)}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          if (raw === '') {
-                            updateStability({ seed: null });
-                            return;
-                          }
-                          const parsed = Math.floor(Number(raw));
-                          if (Number.isFinite(parsed)) {
-                            updateStability({
-                              seed: Math.max(0, Math.min(MAX_STABILITY_SEED, parsed)),
-                            });
-                          }
-                        }}
-                      />
-                      {draft.stability.seed !== null && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => updateStability({ seed: null })}
-                          title="自動導出に戻す"
-                        >
-                          <RotateCcw size={12} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="fader-row" style={{ marginTop: 12 }}>
-                  <div className="fader-top">
-                    <span className="section-hint">
-                      Temperature 上限（0.00 で完全固定＝最も安定）
-                    </span>
-                    <span className="fader-readout mono">
-                      {draft.stability.temperatureCap.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="fader-track-wrap">
-                    <span className="fader-end mono">0.00</span>
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={draft.stability.temperatureCap}
-                      onChange={(e) =>
-                        updateStability({ temperatureCap: Number(e.target.value) })
-                      }
-                    />
-                    <span className="fader-end right mono">1.00</span>
-                  </div>
-                  <div style={{ marginTop: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => updateStability({ temperatureCap: 0 })}
-                      disabled={draft.stability.temperatureCap === 0}
-                    >
-                      0.00 に固定（完全決定論）
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    marginTop: 12,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                  }}
-                >
-                  <label className="manual-style-toggle">
-                    <input
-                      type="checkbox"
-                      checked={draft.stability.loudnessNormalize}
-                      onChange={(e) =>
-                        updateStability({ loudnessNormalize: e.target.checked })
-                      }
-                    />
-                    ラウドネス・無音トリムを統一する（推奨）
-                  </label>
-                  <label className="manual-style-toggle">
-                    <input
-                      type="checkbox"
-                      checked={draft.stability.driftGuard}
-                      onChange={(e) => updateStability({ driftGuard: e.target.checked })}
-                    />
-                    声紋ドリフトガード（アンカー / 候補中央値で逸脱を検知）
-                  </label>
-                </div>
-
-                <div className="fader-row" style={{ marginTop: 8, opacity: draft.stability.driftGuard ? 1 : 0.45 }}>
-                  <div className="fader-top">
-                    <span className="section-hint">
-                      許容ドリフトしきい値（小さいほど厳格）
-                    </span>
-                    <span className="fader-readout mono">
-                      {draft.stability.maxDrift.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="fader-track-wrap">
-                    <span className="fader-end mono">0.10</span>
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={0.1}
-                      max={0.6}
-                      step={0.01}
-                      disabled={!draft.stability.driftGuard}
-                      value={draft.stability.maxDrift}
-                      onChange={(e) => updateStability({ maxDrift: Number(e.target.value) })}
-                    />
-                    <span className="fader-end right mono">0.60</span>
-                  </div>
-                </div>
-
-                {draft.stability.anchorFingerprint && (
-                  <div
-                    style={{
-                      marginTop: 10,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                    }}
-                  >
-                    <span className="section-hint mono">
-                      基準声紋: 重心{' '}
-                      {Math.round(draft.stability.anchorFingerprint.spectralCentroidHz)}Hz /
-                      {' '}ピッチ{' '}
-                      {Math.round(draft.stability.anchorFingerprint.pitchMedianHz)}Hz
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={updatingAnchor}
-                      onClick={handleClearAnchor}
-                    >
-                      解除
-                    </button>
-                  </div>
-                )}
-
-                <div className="section-hint" style={{ marginTop: 10 }}>
-                  候補数×生成回数分のAPIリクエストを消費します。Temperature 0.00 のときは完全貪欲サンプリングのため自動的に1本になります。
-                </div>
-              </fieldset>
+              ) : (
+                <ProStudioPanel
+                  temperature={draft.temperature}
+                  useTemperature={draft.useTemperature}
+                  stability={draft.stability}
+                  stabilityPreview={stabilityPreview}
+                  useManualStyleOverride={draft.useManualStyleOverride}
+                  manualStyleOverride={draft.manualStyleOverride}
+                  compiledStyle={compiledStyle}
+                  compiledPayloadPreview={compiledPayloadPreview}
+                  activeTake={activeTake}
+                  previewFingerprint={previewAudio?.fingerprint ?? null}
+                  compareFingerprint={analyzerCompareTake?.fingerprint ?? null}
+                  compareLabel={analyzerCompareLabel}
+                  canPinAnchor={Boolean(activePreset)}
+                  updatingAnchor={updatingAnchor}
+                  onChangeTemperature={(temperature) =>
+                    setDraft((prev) => ({ ...prev, temperature }))
+                  }
+                  onChangeUseTemperature={(useTemperature) =>
+                    setDraft((prev) => ({ ...prev, useTemperature }))
+                  }
+                  onUpdateStability={updateStability}
+                  onChangeManualOverride={(enabled, value) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      useManualStyleOverride: enabled,
+                      manualStyleOverride: value !== undefined ? value : prev.manualStyleOverride,
+                    }))
+                  }
+                  onPinAnchor={(take) => void handleSetAnchor(take)}
+                  onClearAnchor={() => void handleClearAnchor()}
+                  onToast={showToast}
+                />
+              )}
             </div>
           </div>
         </section>
 
         {/* Right Pane: Script, Generate, Waveform & History */}
         <section className="pane studio-pane">
-          <div className="pane-head">
-            <h2 className="pane-title">台本 & 音声スタジオ</h2>
-            <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
-              {draft.sampleText.length} 文字
-            </span>
-          </div>
-
-          <div className="pane-scroll">
-            <div className="section-block">
+          <div className="pane-scroll studio-scroll">
+            <div className="studio-script-area">
               <div className="section-head" style={{ marginBottom: 8 }}>
-                <label className="section-title" htmlFor="script-textarea">
-                  読み上げテキスト
-                </label>
-                {draft.mode === 'multi' && (
-                  <span className="section-hint">
-                    「{draft.speakers[0]?.label}: セリフ」形式で入力
-                  </span>
-                )}
+                <div className="script-head-left">
+                  <label className="section-title" htmlFor="script-textarea">
+                    読み上げテキスト
+                  </label>
+                  <span className="char-count mono">{draft.sampleText.length}文字</span>
+                </div>
+
+                <div className="menu-anchor" ref={sampleMenuRef}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setSampleMenuOpen((v) => !v)}
+                    aria-haspopup="menu"
+                    aria-expanded={sampleMenuOpen}
+                  >
+                    サンプル文
+                    <ChevronDown size={12} />
+                  </button>
+                  {sampleMenuOpen && (
+                    <div className="popover-menu right" role="menu">
+                      {availableSamples.map((sample) => (
+                        <button
+                          key={sample.id}
+                          type="button"
+                          className="popover-item"
+                          role="menuitem"
+                          onClick={() => handleApplySampleScript(sample.text)}
+                        >
+                          {sample.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <textarea
@@ -1600,12 +1885,6 @@ export function App() {
                 }
                 value={draft.sampleText}
                 onChange={(e) => setDraft((prev) => ({ ...prev, sampleText: e.target.value }))}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    if (!generating) handleGenerate();
-                  }
-                }}
               />
 
               <div className="cue-palette" aria-label="ボーカルタグ挿入">
@@ -1626,37 +1905,65 @@ export function App() {
                 <button
                   type="button"
                   className="btn btn-primary generate-btn"
-                  onClick={handleGenerate}
+                  onClick={() => void handleGenerate()}
                   disabled={generating || !draft.sampleText.trim()}
                 >
                   {generating ? (
                     <>
-                      <Loader2 size={16} className="spin" />
-                      Gemini TTS で生成中...
+                      <Loader2 size={15} className="spin" />
+                      生成中...
                     </>
                   ) : (
                     <>
-                      <Sparkles size={16} />
+                      <Sparkles size={15} />
                       音声を生成 (Ctrl+Enter)
                     </>
                   )}
                 </button>
+                {generating && (
+                  <button
+                    type="button"
+                    className="btn btn-danger cancel-btn"
+                    onClick={handleCancelGenerate}
+                    title="進行中の生成を中断"
+                  >
+                    <Square size={13} />
+                    キャンセル
+                  </button>
+                )}
               </div>
 
               {errorMsg && <div className="error-banner">{errorMsg}</div>}
             </div>
 
-            <div style={{ marginBottom: 14 }}>
+            <div className="studio-player-wrap">
               <WaveformPlayer
                 audioUrl={currentPlayer.audioUrl}
                 title={currentPlayer.title}
                 subtitle={currentPlayer.subtitle}
                 downloadName={currentPlayer.downloadName}
                 autoPlayKey={autoPlayKey}
+                proMode={proMode}
+                fingerprint={currentPlayer.fingerprint}
+                togglePlaySignal={togglePlaySignal}
+                comparePair={
+                  compareATake || compareBTake
+                    ? {
+                        a: compareATake,
+                        b: compareBTake,
+                        activeSlot: activeCompareSlot,
+                        onSelectSlot: handleSelectCompareSlot,
+                        onClear: () => {
+                          setCompareAId(null);
+                          setCompareBId(null);
+                        },
+                      }
+                    : null
+                }
               />
             </div>
 
-            <div className="section-block">
+            <div className="studio-output-area">
               <div className="section-head">
                 <div className="panel-tabs" role="tablist" aria-label="出力パネル切替">
                   <button
@@ -1683,7 +1990,7 @@ export function App() {
                   </button>
                 </div>
                 <span className="section-hint">
-                  {rightTab === 'takes' ? 'クリックで即再生' : '中断・再開・ZIP出力'}
+                  {rightTab === 'takes' ? 'クリックで再生 / A・Bで比較' : '中断・再開・ZIP出力'}
                 </span>
               </div>
 
@@ -1696,119 +2003,31 @@ export function App() {
                   onToast={showToast}
                   onError={(msg) => setErrorMsg(msg)}
                 />
-              ) : takes.length === 0 ? (
-                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', padding: '6px 0' }}>
-                  まだ生成された音声はありません。パラメータを調整して「音声を生成」を押してください。
-                </div>
               ) : (
-                <div className="take-list">
-                  {takes.map((take) => {
-                    const isSelected = !previewAudio && activeTake?.id === take.id;
-                    return (
-                      <div key={take.id} className={`take-row ${isSelected ? 'active' : ''}`}>
-                        <div
-                          className="take-main"
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => {
-                            setPreviewAudio(null);
-                            setActiveTake(take);
-                            setAutoPlayKey((k) => k + 1);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setPreviewAudio(null);
-                              setActiveTake(take);
-                              setAutoPlayKey((k) => k + 1);
-                            }
-                          }}
-                        >
-                          <div className="take-title">{take.presetName}</div>
-                          <div className="take-script">{take.script}</div>
-                          <div className="take-meta">
-                            <span className="badge badge-accent">{take.voiceSummary}</span>
-                            <span className="mono">{take.durationSec.toFixed(1)}s</span>
-                            {take.temperature !== null && (
-                              <span className="mono">T={take.temperature.toFixed(2)}</span>
-                            )}
-                            {take.effectiveTemperature !== null &&
-                              take.effectiveTemperature !== undefined &&
-                              take.effectiveTemperature !== take.temperature && (
-                                <span className="mono">実効T={take.effectiveTemperature.toFixed(2)}</span>
-                              )}
-                            {take.stability?.applied && (
-                              <span className="badge badge-accent" title="声質安定化モードで生成">
-                                <ShieldCheck size={11} /> 安定化
-                              </span>
-                            )}
-                            {typeof take.seed === 'number' && (
-                              <span className="mono">seed {take.seed}</span>
-                            )}
-                            {take.stability && take.stability.candidatesRequested > 1 && (
-                              <span className="mono">
-                                候補{take.stability.candidatesSucceeded}/{take.stability.candidatesRequested}
-                              </span>
-                            )}
-                            {take.stability?.cacheHit && <span className="mono">再現キャッシュ</span>}
-                            {take.stability?.driftWarning && (
-                              <span
-                                className="badge badge-warn"
-                                title="基準声紋からの逸脱がしきい値を超えました"
-                              >
-                                <ShieldAlert size={11} /> ドリフト{' '}
-                                {take.stability.driftDistance?.toFixed(3) ?? ''}
-                              </span>
-                            )}
-                            <span className="mono">{(take.latencyMs / 1000).toFixed(1)}s生成</span>
-                          </div>
-                        </div>
-                        <div className="take-actions">
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-icon"
-                            title="再生"
-                            onClick={() => {
-                              setPreviewAudio(null);
-                              setActiveTake(take);
-                              setAutoPlayKey((k) => k + 1);
-                            }}
-                          >
-                            <Play size={13} />
-                          </button>
-                          <a
-                            href={take.audioUrl}
-                            download={`${sanitizeDownloadFilename(take.presetName, 'take')}-${take.id}.wav`}
-                            className="btn btn-ghost btn-icon"
-                            title="WAVをダウンロード"
-                          >
-                            <Download size={13} />
-                          </a>
-                          {take.fingerprint && activePreset && (
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-icon"
-                              title="このテイクの声質を基準（アンカー）に固定"
-                              disabled={updatingAnchor}
-                              onClick={() => handleSetAnchor(take)}
-                            >
-                              <Target size={13} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-icon"
-                            title="削除"
-                            disabled={deletingTakeId === take.id}
-                            onClick={() => handleDeleteTake(take.id)}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <TakeHistoryPanel
+                  takes={takes}
+                  activeTakeId={activeTake?.id ?? null}
+                  hasPreviewAudio={Boolean(previewAudio)}
+                  activePresetId={activePresetId}
+                  hasSavedPreset={Boolean(activePreset)}
+                  proMode={proMode}
+                  compareAId={compareAId}
+                  compareBId={compareBId}
+                  updatingAnchor={updatingAnchor}
+                  deletingTakeId={deletingTakeId}
+                  onPlayTake={(take) => {
+                    setPreviewAudio(null);
+                    setActiveTake(take);
+                    setAutoPlayKey((k) => k + 1);
+                  }}
+                  onToggleCompare={handleToggleCompare}
+                  onRestoreScript={(script) => {
+                    setDraft((prev) => ({ ...prev, sampleText: script }));
+                    showToast('台本を入力欄に復元しました');
+                  }}
+                  onSetAnchor={(take) => void handleSetAnchor(take)}
+                  onDeleteTake={(id) => void handleDeleteTake(id)}
+                />
               )}
             </div>
           </div>
@@ -1820,10 +2039,13 @@ export function App() {
           preset={activePreset}
           customVoices={customVoices}
           hasFfmpeg={hasFfmpeg}
+          proMode={proMode}
           onClose={() => setShowDatasetDialog(false)}
           onSubmit={handleCreateDatasetJob}
         />
       )}
+
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

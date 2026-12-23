@@ -1,30 +1,36 @@
-import { Plus, Search, Star, Users } from 'lucide-react';
+import { PanelLeftClose, Plus, Search, ShieldCheck, Star, Users } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { VoicePreset } from '../../shared/types';
 
 interface PresetSidebarProps {
   presets: VoicePreset[];
   activePresetId: string | null;
+  proMode: boolean;
   onSelect: (preset: VoicePreset) => void;
   onCreateNew: () => void;
   onToggleFavorite: (preset: VoicePreset) => void;
+  onCollapse: () => void;
 }
 
 type ShelfFilter = 'all' | 'fav' | 'multi';
+type ShelfSort = 'updated' | 'fav' | 'name';
 
 export function PresetSidebar({
   presets,
   activePresetId,
+  proMode,
   onSelect,
   onCreateNew,
   onToggleFavorite,
+  onCollapse,
 }: PresetSidebarProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ShelfFilter>('all');
+  const [sort, setSort] = useState<ShelfSort>('updated');
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return presets.filter((p) => {
+    const list = presets.filter((p) => {
       if (filter === 'fav' && !p.favorite) return false;
       if (filter === 'multi' && p.mode !== 'multi') return false;
       if (!q) return true;
@@ -38,16 +44,43 @@ export function PresetSidebar({
         p.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [presets, query, filter]);
+
+    const sorted = [...list];
+    if (sort === 'name') {
+      sorted.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+    } else if (sort === 'fav') {
+      sorted.sort((a, b) => {
+        if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      });
+    } else {
+      sorted.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    }
+    return sorted;
+  }, [presets, query, filter, sort]);
 
   return (
     <aside className="pane preset-pane">
       <div className="pane-head">
-        <h2 className="pane-title">プリセット ({presets.length})</h2>
-        <button type="button" className="btn btn-primary btn-sm" onClick={onCreateNew}>
-          <Plus size={14} />
-          新規作成
-        </button>
+        <div className="pane-head-left">
+          <h2 className="pane-title">プリセット</h2>
+          <span className="count-pill mono">{presets.length}</span>
+        </div>
+        <div className="pane-head-actions">
+          <button type="button" className="btn btn-primary btn-sm" onClick={onCreateNew}>
+            <Plus size={13} />
+            新規
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon sidebar-collapse-btn"
+            onClick={onCollapse}
+            title="サイドバーを折りたたむ"
+            aria-label="サイドバーを折りたたむ"
+          >
+            <PanelLeftClose size={14} />
+          </button>
+        </div>
       </div>
 
       <div className="shelf-tools">
@@ -56,42 +89,53 @@ export function PresetSidebar({
           <input
             type="text"
             className="text-input search-input"
-            placeholder="プリセット名・タグ・声で検索"
+            placeholder="名前・タグ・声で検索"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
 
-        <div className="filter-row">
-          <button
-            type="button"
-            className={`pill-tab ${filter === 'all' ? 'active' : ''}`}
-            onClick={() => setFilter('all')}
+        <div className="filter-sort-row">
+          <div className="filter-row" role="group" aria-label="プリセットフィルタ">
+            <button
+              type="button"
+              className={`pill-tab ${filter === 'all' ? 'active' : ''}`}
+              onClick={() => setFilter('all')}
+            >
+              すべて
+            </button>
+            <button
+              type="button"
+              className={`pill-tab ${filter === 'fav' ? 'active' : ''}`}
+              onClick={() => setFilter('fav')}
+            >
+              ★
+            </button>
+            <button
+              type="button"
+              className={`pill-tab ${filter === 'multi' ? 'active' : ''}`}
+              onClick={() => setFilter('multi')}
+            >
+              対談
+            </button>
+          </div>
+
+          <select
+            className="sort-select"
+            aria-label="並び替え"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as ShelfSort)}
           >
-            すべて
-          </button>
-          <button
-            type="button"
-            className={`pill-tab ${filter === 'fav' ? 'active' : ''}`}
-            onClick={() => setFilter('fav')}
-          >
-            ★ お気に入り
-          </button>
-          <button
-            type="button"
-            className={`pill-tab ${filter === 'multi' ? 'active' : ''}`}
-            onClick={() => setFilter('multi')}
-          >
-            2話者
-          </button>
+            <option value="updated">更新順</option>
+            <option value="fav">★優先</option>
+            <option value="name">名前順</option>
+          </select>
         </div>
       </div>
 
       <div className="preset-list">
         {filtered.length === 0 ? (
-          <div className="preset-empty" style={{ padding: 16, textAlign: 'center', color: 'var(--ink-secondary)', fontSize: 12.5 }}>
-            一致するプリセットがありません。
-          </div>
+          <div className="preset-empty">一致するプリセットがありません。</div>
         ) : (
           filtered.map((preset) => {
             const isActive = preset.id === activePresetId;
@@ -122,33 +166,31 @@ export function PresetSidebar({
                       onToggleFavorite(preset);
                     }}
                   >
-                    <Star size={14} fill={preset.favorite ? 'currentColor' : 'none'} />
+                    <Star size={13} fill={preset.favorite ? 'currentColor' : 'none'} />
                   </button>
                 </div>
 
                 {preset.description && (
-                  <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', lineHeight: 1.35 }}>
-                    {preset.description}
-                  </div>
+                  <div className="preset-item-desc">{preset.description}</div>
                 )}
 
                 <div className="preset-item-meta">
                   {preset.mode === 'multi' ? (
                     <span className="badge badge-accent">
-                      <Users size={11} style={{ marginRight: 3 }} />
+                      <Users size={10} style={{ marginRight: 3 }} />
                       {preset.speakers[0]?.voiceName} / {preset.speakers[1]?.voiceName}
                     </span>
                   ) : (
                     <span className="badge badge-accent">{preset.voiceName}</span>
                   )}
-                  {preset.useTemperature && (
+                  {preset.stability?.anchorFingerprint && (
+                    <span className="badge badge-subtle" title="声紋アンカー固定済み">
+                      <ShieldCheck size={10} />
+                    </span>
+                  )}
+                  {proMode && preset.useTemperature && (
                     <span className="badge mono">T={preset.temperature.toFixed(2)}</span>
                   )}
-                  {preset.tags.slice(0, 2).map((tag) => (
-                    <span key={tag} className="badge">
-                      #{tag}
-                    </span>
-                  ))}
                 </div>
               </div>
             );

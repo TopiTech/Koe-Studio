@@ -163,7 +163,10 @@ export const api = {
     });
   },
 
-  async generateTts(req: GenerateTtsRequest): Promise<{
+  async generateTts(
+    req: GenerateTtsRequest,
+    signal?: AbortSignal
+  ): Promise<{
     take?: TakeRecord;
     preview?: {
       audioUrl: string;
@@ -180,6 +183,7 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify(req),
+        signal,
       },
       LONG_TIMEOUT_MS
     );

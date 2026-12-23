@@ -1,5 +1,14 @@
-import { Download, Pause, Play, Repeat, Volume2 } from 'lucide-react';
+import { Download, Pause, Play, Repeat, Volume2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import type { TakeRecord, VoiceFingerprint } from '../../shared/types';
+
+export interface ComparePair {
+  a: TakeRecord | null;
+  b: TakeRecord | null;
+  activeSlot: 'a' | 'b' | null;
+  onSelectSlot: (slot: 'a' | 'b') => void;
+  onClear: () => void;
+}
 
 interface WaveformPlayerProps {
   audioUrl: string | null;
@@ -7,6 +16,10 @@ interface WaveformPlayerProps {
   subtitle?: string;
   downloadName?: string;
   autoPlayKey?: string | number;
+  proMode?: boolean;
+  fingerprint?: VoiceFingerprint | null;
+  comparePair?: ComparePair | null;
+  togglePlaySignal?: number;
 }
 
 const SPEEDS = [0.75, 1, 1.25, 1.5];
@@ -39,6 +52,10 @@ export function WaveformPlayer({
   subtitle,
   downloadName = 'gemini-tts.wav',
   autoPlayKey,
+  proMode = false,
+  fingerprint = null,
+  comparePair = null,
+  togglePlaySignal = 0,
 }: WaveformPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -51,6 +68,7 @@ export function WaveformPlayer({
   const [audioError, setAudioError] = useState<string | null>(null);
   const [canvasRevision, setCanvasRevision] = useState(0);
   const speedRef = useRef(SPEEDS[1]);
+  const prevToggleSignalRef = useRef(togglePlaySignal);
 
   useEffect(() => {
     speedRef.current = SPEEDS[speedIdx];
@@ -152,6 +170,22 @@ export function WaveformPlayer({
     el.playbackRate = SPEEDS[speedIdx];
   }, [loop, speedIdx]);
 
+  // External Spacebar toggle
+  useEffect(() => {
+    if (togglePlaySignal === prevToggleSignalRef.current) return;
+    prevToggleSignalRef.current = togglePlaySignal;
+    const el = audioRef.current;
+    if (!el || !audioUrl) return;
+    if (el.paused) {
+      setAudioError(null);
+      el.play().catch(() => {
+        setAudioError('音声の再生を開始できませんでした。');
+      });
+    } else {
+      el.pause();
+    }
+  }, [togglePlaySignal, audioUrl]);
+
   // Draw waveform canvas
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -168,11 +202,11 @@ export function WaveformPlayer({
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.fillStyle = '#10161d';
+    ctx.fillStyle = '#0c1016';
     ctx.fillRect(0, 0, width, height);
 
     // Center hairline
-    ctx.fillStyle = '#1e2936';
+    ctx.fillStyle = '#1f2937';
     ctx.fillRect(0, Math.floor(height / 2), width, 1);
 
     const sourceBars = peaks.length > 0 ? peaks : Array.from({ length: 64 }, () => 0.08);
@@ -199,9 +233,9 @@ export function WaveformPlayer({
       const y = (height - barH) / 2;
       ctx.fillStyle = audioUrl
         ? x <= headX
-          ? '#4589ff'
-          : '#3c4d63'
-        : '#232f3e';
+          ? '#2dd4bf'
+          : '#334155'
+        : '#1e293b';
       ctx.fillRect(x, y, barWidth, barH);
     });
 
@@ -238,12 +272,70 @@ export function WaveformPlayer({
     setCurrentTime(el.currentTime);
   };
 
+  const hasCompare = Boolean(comparePair && (comparePair.a || comparePair.b));
+  const durationDiff =
+    comparePair?.a && comparePair?.b
+      ? comparePair.b.durationSec - comparePair.a.durationSec
+      : null;
+
   return (
     <div className="player-deck">
+      {hasCompare && comparePair && (
+        <div className="compare-bar" role="group" aria-label="A/Bテイク比較">
+          <div className="compare-slots">
+            <button
+              type="button"
+              className={`compare-slot-btn ${comparePair.activeSlot === 'a' ? 'active-a' : ''}`}
+              disabled={!comparePair.a}
+              onClick={() => comparePair.onSelectSlot('a')}
+              title="Aテイクを再生 (Alt+A)"
+            >
+              <span className="compare-letter">A</span>
+              <span className="compare-slot-text">
+                {comparePair.a
+                  ? `${comparePair.a.voiceSummary} · ${comparePair.a.durationSec.toFixed(1)}s`
+                  : '未設定'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`compare-slot-btn ${comparePair.activeSlot === 'b' ? 'active-b' : ''}`}
+              disabled={!comparePair.b}
+              onClick={() => comparePair.onSelectSlot('b')}
+              title="Bテイクを再生 (Alt+B)"
+            >
+              <span className="compare-letter">B</span>
+              <span className="compare-slot-text">
+                {comparePair.b
+                  ? `${comparePair.b.voiceSummary} · ${comparePair.b.durationSec.toFixed(1)}s`
+                  : '未設定'}
+              </span>
+            </button>
+          </div>
+          <div className="compare-bar-end">
+            {durationDiff !== null && (
+              <span className="compare-diff mono">
+                Δ{durationDiff >= 0 ? '+' : ''}
+                {durationDiff.toFixed(1)}s
+              </span>
+            )}
+            <button
+              type="button"
+              className="compare-clear-btn"
+              onClick={comparePair.onClear}
+              title="A/B比較を解除"
+              aria-label="A/B比較を解除"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="player-meta-row">
         <div>
           <div className="player-title">{title}</div>
-          {subtitle && <div>{subtitle}</div>}
+          {subtitle && <div className="player-subtitle">{subtitle}</div>}
         </div>
         <div className="player-time mono">
           {formatTime(currentTime)} / {formatTime(duration)}
@@ -332,6 +424,17 @@ export function WaveformPlayer({
           </a>
         )}
       </div>
+
+      {proMode && fingerprint && (
+        <div className="player-telemetry mono" aria-label="音響テレメトリ">
+          <span>RMS {fingerprint.rmsDb.toFixed(1)}dB</span>
+          <span>Peak {fingerprint.peakDb.toFixed(1)}dB</span>
+          <span>
+            F0 {fingerprint.pitchMedianHz > 0 ? `${Math.round(fingerprint.pitchMedianHz)}Hz` : '—'}
+          </span>
+          <span>Centroid {Math.round(fingerprint.spectralCentroidHz)}Hz</span>
+        </div>
+      )}
     </div>
   );
 }
