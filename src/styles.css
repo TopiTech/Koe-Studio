@@ -258,6 +258,8 @@ button:disabled {
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
+  background: var(--bg-recessed);
+  color: var(--ink-secondary);
 }
 
 .status-pill.ok {
@@ -607,16 +609,12 @@ button:disabled {
 }
 
 .preset-item {
+  position: relative;
   width: 100%;
-  text-align: left;
   background: transparent;
   border: 1px solid transparent;
   border-left: 2px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 8px 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
 }
 
 .preset-item:hover {
@@ -627,6 +625,18 @@ button:disabled {
   background: var(--bg-surface);
   border-color: var(--border-seam);
   border-left-color: var(--accent-signal);
+}
+
+.preset-item-select {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 8px 34px 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-radius: inherit;
 }
 
 .preset-item-top {
@@ -669,7 +679,15 @@ button:disabled {
   padding: 2px;
   color: var(--ink-muted);
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+}
+
+.preset-star-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
 }
 
 .star-btn.fav {
@@ -1197,14 +1215,10 @@ input[type='range'].studio-range::-moz-range-thumb {
 }
 
 .voice-card {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px 9px;
+  position: relative;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-seam);
   background: var(--bg-surface);
-  text-align: left;
 }
 
 .voice-card:hover {
@@ -1216,10 +1230,28 @@ input[type='range'].studio-range::-moz-range-thumb {
   background: var(--accent-signal-soft);
 }
 
-.voice-card-top {
+.voice-card-select {
+  width: 100%;
+  border: none;
+  background: transparent;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 9px;
+  text-align: left;
+  border-radius: inherit;
+}
+
+.voice-card-select .voice-card-name {
+  padding-right: 26px;
+}
+
+.voice-card-select.custom .voice-card-name {
+  padding-right: 48px;
+}
+
+.voice-card-badges {
+  display: flex;
   gap: 4px;
   flex-wrap: wrap;
 }
@@ -1232,6 +1264,9 @@ input[type='range'].studio-range::-moz-range-thumb {
 }
 
 .voice-card-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -2869,6 +2904,18 @@ input[type='range'].studio-range::-moz-range-thumb {
   .compare-clear-btn {
     width: 40px;
     height: 40px;
+  }
+
+  .preset-item-select {
+    padding-right: 52px;
+  }
+
+  .voice-card-select .voice-card-name {
+    padding-right: 48px;
+  }
+
+  .voice-card-select.custom .voice-card-name {
+    padding-right: 88px;
   }
 
   input[type='range'].studio-range {

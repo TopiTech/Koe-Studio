@@ -28,12 +28,13 @@ function normalizeEntryName(name: string): string {
 }
 
 function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
-  const year = Math.max(1980, Math.min(2107, date.getFullYear()));
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
-  const hours = date.getHours();
-  const minutes = date.getMinutes();
-  const seconds = Math.floor(date.getSeconds() / 2);
+  const safeDate = Number.isFinite(date.getTime()) ? date : new Date(1980, 0, 1, 0, 0, 0);
+  const year = Math.max(1980, Math.min(2107, safeDate.getFullYear()));
+  const month = safeDate.getMonth() + 1;
+  const day = safeDate.getDate();
+  const hours = safeDate.getHours();
+  const minutes = safeDate.getMinutes();
+  const seconds = Math.floor(safeDate.getSeconds() / 2);
 
   const dosTime = (hours << 11) | (minutes << 5) | seconds;
   const dosDate = ((year - 1980) << 9) | (month << 5) | day;
@@ -92,6 +93,7 @@ export async function writeZipToStream(
   output: Writable
 ): Promise<void> {
   const records: CentralRecord[] = [];
+  const seenNames = new Set<string>();
   let offset = 0;
 
   for await (const entry of entries) {
@@ -99,6 +101,11 @@ export async function writeZipToStream(
       throw new Error('ZIP64 is not supported for archives exceeding 65535 entries');
     }
     const safeName = normalizeEntryName(entry.name);
+    const lowerName = safeName.toLowerCase();
+    if (seenNames.has(lowerName)) {
+      throw new Error(`Duplicate ZIP entry name: ${safeName}`);
+    }
+    seenNames.add(lowerName);
     const nameBytes = Buffer.from(safeName, 'utf8');
     const data = entry.data;
     const size = data.length;

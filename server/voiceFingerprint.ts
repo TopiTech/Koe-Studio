@@ -78,8 +78,8 @@ function toDb(value: number): number {
  * recognizable: spectral envelope, brightness, pitch center and pitch spread.
  */
 export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
-  const { pcm, sampleRate, channels, bitDepth } = extractPcmFromWav(wavBuffer);
-  if (bitDepth !== 16 || channels < 1) {
+  const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
+  if (audioFormat !== 1 || bitDepth !== 16 || channels < 1) {
     return emptyFingerprint();
   }
   const frameCount = Math.floor(pcm.length / 2 / channels);
@@ -175,28 +175,32 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
   const upperHz = Math.min(8000, (sampleRate / 2) * 0.96);
   const bandEnergies = new Array<number>(FINGERPRINT_BAND_COUNT).fill(0);
   const bandEdges: number[] = [];
-  for (let b = 0; b <= FINGERPRINT_BAND_COUNT; b++) {
-    const ratio = b / FINGERPRINT_BAND_COUNT;
-    bandEdges.push(MIN_CENTROID_HZ * (upperHz / MIN_CENTROID_HZ) ** ratio);
+  if (upperHz > MIN_CENTROID_HZ) {
+    for (let b = 0; b <= FINGERPRINT_BAND_COUNT; b++) {
+      const ratio = b / FINGERPRINT_BAND_COUNT;
+      bandEdges.push(MIN_CENTROID_HZ * (upperHz / MIN_CENTROID_HZ) ** ratio);
+    }
   }
 
   let totalPower = 0;
   let weightedHz = 0;
-  for (let k = 1; k <= fftSize / 2; k++) {
-    const hz = k * binHz;
-    if (hz < MIN_CENTROID_HZ || hz > upperHz) continue;
-    const p = power[k];
-    if (!Number.isFinite(p) || p <= 0) continue;
-    totalPower += p;
-    weightedHz += hz * p;
-    let bandIdx = FINGERPRINT_BAND_COUNT - 1;
-    for (let b = 0; b < FINGERPRINT_BAND_COUNT; b++) {
-      if (hz <= bandEdges[b + 1]) {
-        bandIdx = b;
-        break;
+  if (bandEdges.length === FINGERPRINT_BAND_COUNT + 1) {
+    for (let k = 1; k <= fftSize / 2; k++) {
+      const hz = k * binHz;
+      if (hz < MIN_CENTROID_HZ || hz > upperHz) continue;
+      const p = power[k];
+      if (!Number.isFinite(p) || p <= 0) continue;
+      totalPower += p;
+      weightedHz += hz * p;
+      let bandIdx = FINGERPRINT_BAND_COUNT - 1;
+      for (let b = 0; b < FINGERPRINT_BAND_COUNT; b++) {
+        if (hz <= bandEdges[b + 1]) {
+          bandIdx = b;
+          break;
+        }
       }
+      bandEnergies[bandIdx] += p;
     }
-    bandEnergies[bandIdx] += p;
   }
 
   const normalizedBands =
@@ -205,8 +209,8 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
       : new Array<number>(FINGERPRINT_BAND_COUNT).fill(0);
   const spectralCentroidHz = totalPower > 0 ? Number((weightedHz / totalPower).toFixed(1)) : 0;
 
-  // Pitch (autocorrelation on evenly spaced frames)
-  const pitchWindow = 768;
+  // Pitch (autocorrelation on evenly spaced frames, scaled to preserve window duration >= 32ms)
+  const pitchWindow = Math.max(768, Math.round(sampleRate * 0.032));
   const lagMin = Math.max(1, Math.floor(sampleRate / MAX_F0_HZ));
   const lagMax = Math.min(pitchWindow - 2, Math.ceil(sampleRate / MIN_F0_HZ));
   const pitchSamples: number[] = [];

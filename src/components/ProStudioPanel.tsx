@@ -470,7 +470,9 @@ export function ProStudioPanel({
                   className="btn btn-ghost btn-sm"
                   onClick={() =>
                     void copyText(
-                      useManualStyleOverride ? manualStyleOverride : compiledStyle,
+                      useManualStyleOverride && manualStyleOverride.trim()
+                        ? manualStyleOverride
+                        : compiledStyle,
                       'style',
                       '演出プロンプト'
                     )
@@ -482,13 +484,20 @@ export function ProStudioPanel({
               </div>
 
               {useManualStyleOverride ? (
-                <textarea
-                  className="text-area mono"
-                  style={{ minHeight: 84, fontSize: 12 }}
-                  value={manualStyleOverride}
-                  onChange={(e) => onChangeManualOverride(true, e.target.value)}
-                  placeholder="Gemini TTS に渡すスタイル指示を直接入力"
-                />
+                <>
+                  <textarea
+                    className="text-area mono"
+                    style={{ minHeight: 84, fontSize: 12 }}
+                    value={manualStyleOverride}
+                    onChange={(e) => onChangeManualOverride(true, e.target.value)}
+                    placeholder="Gemini TTS に渡すスタイル指示を直接入力"
+                  />
+                  {!manualStyleOverride.trim() && (
+                    <div className="section-hint">
+                      空欄の間は自動生成プロンプトが適用されます: {compiledStyle}
+                    </div>
+                  )}
+                </>
               ) : (
                 <div className="compiled-preview">{compiledStyle}</div>
               )}

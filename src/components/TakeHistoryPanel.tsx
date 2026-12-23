@@ -157,11 +157,11 @@ export function TakeHistoryPanel({
 
                     {proMode && (
                       <>
-                        {take.temperature !== null && (
+                        {typeof take.temperature === 'number' && Number.isFinite(take.temperature) && (
                           <span className="mono">T={take.temperature.toFixed(2)}</span>
                         )}
-                        {take.effectiveTemperature !== null &&
-                          take.effectiveTemperature !== undefined &&
+                        {typeof take.effectiveTemperature === 'number' &&
+                          Number.isFinite(take.effectiveTemperature) &&
                           take.effectiveTemperature !== take.temperature && (
                             <span className="mono">
                               実効T={take.effectiveTemperature.toFixed(2)}

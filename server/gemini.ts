@@ -8,19 +8,31 @@ import type {
   TtsModelOption,
   VoiceFingerprint,
 } from '../shared/types';
-import { normalizeGeminiAudioToWav, type NormalizedWav } from './audio';
+import { normalizeGeminiAudioToWav, type NormalizedWav, type RawAudioMetrics } from './audio';
+import { isPlainObject } from './fsUtil';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CUSTOM_VOICE_ID_RE = /^voice_[a-zA-Z0-9_-]+$/;
+const MAX_SEED_UNSUPPORTED_CACHE = 128;
+
+function isValidModelId(model: unknown): model is string {
+  return (
+    typeof model === 'string' &&
+    MODEL_ID_RE.test(model) &&
+    model !== '.' &&
+    model !== '..' &&
+    !model.includes('..')
+  );
+}
 
 let cachedModels: { expiresAt: number; models: TtsModelOption[] } | null = null;
 /** Models that rejected generationConfig.seed (400) — seed is omitted for them. */
 const seedUnsupportedModels = new Set<string>();
 
 function isSeedRejection(json: unknown): boolean {
-  if (!json || typeof json !== 'object') return false;
-  const err = (json as { error?: { message?: string } }).error;
+  if (!isPlainObject(json)) return false;
+  const err = isPlainObject(json.error) ? json.error : null;
   const message = typeof err?.message === 'string' ? err.message : '';
   return /seed/i.test(message) && /unknown|invalid|not supported|unrecognized|unexpected/i.test(message);
 }
@@ -115,6 +127,8 @@ export interface TtsGenerationResult {
   fingerprint?: VoiceFingerprint | null;
   /** Anti-variance report (set by the stabilizer) */
   stability?: TakeStabilitySummary | null;
+  /** Pre-mastering raw metrics captured before loudness normalization */
+  rawMetrics?: RawAudioMetrics | null;
 }
 
 export class GeminiApiError extends Error {
@@ -123,6 +137,7 @@ export class GeminiApiError extends Error {
   readonly quotaKind?: 'rpm' | 'rpd' | 'other';
   readonly retryAfterMs?: number;
   readonly apiStatus?: string;
+  readonly code?: 'MISSING_API_KEY';
 
   constructor(
     message: string,
@@ -132,6 +147,7 @@ export class GeminiApiError extends Error {
       quotaKind?: 'rpm' | 'rpd' | 'other';
       retryAfterMs?: number;
       apiStatus?: string;
+      code?: 'MISSING_API_KEY';
     }
   ) {
     super(message);
@@ -141,6 +157,7 @@ export class GeminiApiError extends Error {
     this.quotaKind = opts.quotaKind;
     this.retryAfterMs = opts.retryAfterMs;
     this.apiStatus = opts.apiStatus;
+    this.code = opts.code;
   }
 }
 
@@ -187,7 +204,7 @@ export function parseGeminiErrorResponse(
   retryAfterHeader: string | null,
   json: unknown
 ): GeminiApiError {
-  const body = (json && typeof json === 'object' ? json : {}) as RawGeminiErrorBody;
+  const body = (isPlainObject(json) ? json : {}) as RawGeminiErrorBody;
   const apiMsg = body.error?.message || `HTTP ${status}`;
   const apiStatus = body.error?.status;
 
@@ -247,9 +264,10 @@ export async function generateGeminiTts(
     throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
       status: 401,
       retryable: false,
+      code: 'MISSING_API_KEY',
     });
   }
-  if (!req.model || typeof req.model !== 'string' || !MODEL_ID_RE.test(req.model)) {
+  if (!isValidModelId(req.model)) {
     throw new GeminiApiError('不正なモデルIDです。', {
       status: 400,
       retryable: false,
@@ -325,7 +343,13 @@ export async function generateGeminiTts(
           }
         );
         latencyMs = Date.now() - startedAt;
-        json = (await response.json().catch(() => ({}))) as GenerateJson;
+        const parsedJson: unknown = await response.json().catch((parseErr: unknown) => {
+          if (isAbortError(parseErr) || options?.signal?.aborted || timeoutController.signal.aborted) {
+            throw parseErr;
+          }
+          return {};
+        });
+        json = isPlainObject(parsedJson) ? (parsedJson as GenerateJson) : {};
       } catch (err) {
         if (options?.signal?.aborted) {
           const abortErr = new Error('処理が中断されました。');
@@ -354,6 +378,9 @@ export async function generateGeminiTts(
         'seed' in generationConfig &&
         isSeedRejection(json)
       ) {
+        if (seedUnsupportedModels.size >= MAX_SEED_UNSUPPORTED_CACHE) {
+          seedUnsupportedModels.clear();
+        }
         seedUnsupportedModels.add(req.model);
         delete generationConfig.seed;
         response = null;
@@ -374,7 +401,7 @@ export async function generateGeminiTts(
   }
 
   const parts = json.candidates?.[0]?.content?.parts || [];
-  const audioPart = parts.find((p) => p.inlineData?.data);
+  const audioPart = parts.find((p) => typeof p.inlineData?.data === 'string' && p.inlineData.data.length > 0);
   if (!audioPart?.inlineData?.data) {
     const finishReason = json.candidates?.[0]?.finishReason;
     throw new GeminiApiError(
@@ -459,6 +486,7 @@ export async function createDesignedVoice(
     throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
       status: 401,
       retryable: false,
+      code: 'MISSING_API_KEY',
     });
   }
   if (!req.prompt || typeof req.prompt !== 'string' || !req.prompt.trim()) {
@@ -477,7 +505,7 @@ export async function createDesignedVoice(
     typeof req.model === 'string' && req.model.trim()
       ? req.model.trim()
       : 'gemini-3.8-flash-tts';
-  if (!MODEL_ID_RE.test(model)) {
+  if (!isValidModelId(model)) {
     throw new GeminiApiError('不正なモデルIDです。', {
       status: 400,
       retryable: false,
@@ -513,7 +541,13 @@ export async function createDesignedVoice(
       }),
       signal: controller.signal,
     });
-    data = (await res.json().catch(() => ({}))) as typeof data;
+    const parsedDesign: unknown = await res.json().catch((parseErr: unknown) => {
+      if (isAbortError(parseErr) || controller.signal.aborted) {
+        throw parseErr;
+      }
+      return {};
+    });
+    data = isPlainObject(parsedDesign) ? (parsedDesign as typeof data) : {};
   } catch (err) {
     if (isAbortError(err)) {
       throw new GeminiApiError('Voice Design API の応答がタイムアウトしました（90秒）。', {
@@ -540,11 +574,19 @@ export async function createDesignedVoice(
   }
 
   const voice = mapCustomVoice(data);
+  if (!voice.id) {
+    throw new GeminiApiError('Voice Design API からボイスIDが返却されませんでした。', {
+      status: 502,
+      retryable: true,
+    });
+  }
   let sampleAudioUrl: string | undefined;
-  if (data.sample_audio?.data) {
+  if (typeof data.sample_audio?.data === 'string' && data.sample_audio.data.length > 0) {
     const raw = Buffer.from(data.sample_audio.data, 'base64');
-    const wav = normalizeGeminiAudioToWav(raw, data.sample_audio.mime_type);
-    sampleAudioUrl = `data:audio/wav;base64,${wav.buffer.toString('base64')}`;
+    if (raw.length > 0) {
+      const wav = normalizeGeminiAudioToWav(raw, data.sample_audio.mime_type);
+      sampleAudioUrl = `data:audio/wav;base64,${wav.buffer.toString('base64')}`;
+    }
   }
 
   return { voice, sampleAudioUrl };
@@ -556,6 +598,7 @@ export async function deleteCustomVoice(voiceId: string): Promise<void> {
     throw new GeminiApiError('GEMINI_API_KEY が .env に設定されていません。', {
       status: 401,
       retryable: false,
+      code: 'MISSING_API_KEY',
     });
   }
   if (!CUSTOM_VOICE_ID_RE.test(voiceId)) {
@@ -575,7 +618,17 @@ export async function deleteCustomVoice(voiceId: string): Promise<void> {
       headers: { 'x-goog-api-key': apiKey },
       signal: controller.signal,
     });
-    data = res.ok ? {} : ((await res.json().catch(() => ({}))) as typeof data);
+    if (res.ok) {
+      data = {};
+    } else {
+      const parsedDelete: unknown = await res.json().catch((parseErr: unknown) => {
+        if (isAbortError(parseErr) || controller.signal.aborted) {
+          throw parseErr;
+        }
+        return {};
+      });
+      data = isPlainObject(parsedDelete) ? (parsedDelete as typeof data) : {};
+    }
   } catch (err) {
     if (isAbortError(err)) {
       throw new GeminiApiError('カスタムボイス削除APIがタイムアウトしました。', {

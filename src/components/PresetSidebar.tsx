@@ -15,6 +15,15 @@ interface PresetSidebarProps {
 type ShelfFilter = 'all' | 'fav' | 'multi';
 type ShelfSort = 'updated' | 'fav' | 'name';
 
+function isShelfSort(value: string): value is ShelfSort {
+  return value === 'updated' || value === 'fav' || value === 'name';
+}
+
+function safeTimestamp(value: string): number {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function PresetSidebar({
   presets,
   activePresetId,
@@ -51,10 +60,10 @@ export function PresetSidebar({
     } else if (sort === 'fav') {
       sorted.sort((a, b) => {
         if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
-        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+        return safeTimestamp(b.updatedAt) - safeTimestamp(a.updatedAt);
       });
     } else {
-      sorted.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      sorted.sort((a, b) => safeTimestamp(b.updatedAt) - safeTimestamp(a.updatedAt));
     }
     return sorted;
   }, [presets, query, filter, sort]);
@@ -124,7 +133,11 @@ export function PresetSidebar({
             className="sort-select"
             aria-label="並び替え"
             value={sort}
-            onChange={(e) => setSort(e.target.value as ShelfSort)}
+            onChange={(e) => {
+              if (isShelfSort(e.target.value)) {
+                setSort(e.target.value);
+              }
+            }}
           >
             <option value="updated">更新順</option>
             <option value="fav">★優先</option>
@@ -140,58 +153,50 @@ export function PresetSidebar({
           filtered.map((preset) => {
             const isActive = preset.id === activePresetId;
             return (
-              <div
-                key={preset.id}
-                role="button"
-                tabIndex={0}
-                className={`preset-item ${isActive ? 'active' : ''}`}
-                onClick={() => onSelect(preset)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelect(preset);
-                  }
-                }}
-              >
-                <div className="preset-item-top">
-                  <span className="preset-item-name">{preset.name}</span>
-                  <button
-                    type="button"
-                    className={`star-btn ${preset.favorite ? 'fav' : ''}`}
-                    title={preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}
-                    aria-label={`${preset.name} を${preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}`}
-                    aria-pressed={preset.favorite}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleFavorite(preset);
-                    }}
-                  >
-                    <Star size={13} fill={preset.favorite ? 'currentColor' : 'none'} />
-                  </button>
-                </div>
+              <div key={preset.id} className={`preset-item ${isActive ? 'active' : ''}`}>
+                <button
+                  type="button"
+                  className="preset-item-select"
+                  onClick={() => onSelect(preset)}
+                  aria-current={isActive ? 'true' : undefined}
+                >
+                  <span className="preset-item-top">
+                    <span className="preset-item-name">{preset.name}</span>
+                  </span>
 
-                {preset.description && (
-                  <div className="preset-item-desc">{preset.description}</div>
-                )}
+                  {preset.description && (
+                    <span className="preset-item-desc">{preset.description}</span>
+                  )}
 
-                <div className="preset-item-meta">
-                  {preset.mode === 'multi' ? (
-                    <span className="badge badge-accent">
-                      <Users size={10} style={{ marginRight: 3 }} />
-                      {preset.speakers[0]?.voiceName} / {preset.speakers[1]?.voiceName}
-                    </span>
-                  ) : (
-                    <span className="badge badge-accent">{preset.voiceName}</span>
-                  )}
-                  {preset.stability?.anchorFingerprint && (
-                    <span className="badge badge-subtle" title="声紋アンカー固定済み">
-                      <ShieldCheck size={10} />
-                    </span>
-                  )}
-                  {proMode && preset.useTemperature && (
-                    <span className="badge mono">T={preset.temperature.toFixed(2)}</span>
-                  )}
-                </div>
+                  <span className="preset-item-meta">
+                    {preset.mode === 'multi' ? (
+                      <span className="badge badge-accent">
+                        <Users size={10} style={{ marginRight: 3 }} />
+                        {preset.speakers[0]?.voiceName} / {preset.speakers[1]?.voiceName}
+                      </span>
+                    ) : (
+                      <span className="badge badge-accent">{preset.voiceName}</span>
+                    )}
+                    {preset.stability?.anchorFingerprint && (
+                      <span className="badge badge-subtle" title="声紋アンカー固定済み">
+                        <ShieldCheck size={10} />
+                      </span>
+                    )}
+                    {proMode && preset.useTemperature && (
+                      <span className="badge mono">T={preset.temperature.toFixed(2)}</span>
+                    )}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`star-btn preset-star-btn ${preset.favorite ? 'fav' : ''}`}
+                  title={preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}
+                  aria-label={`${preset.name} を${preset.favorite ? 'お気に入り解除' : 'お気に入り登録'}`}
+                  aria-pressed={preset.favorite}
+                  onClick={() => onToggleFavorite(preset)}
+                >
+                  <Star size={13} fill={preset.favorite ? 'currentColor' : 'none'} />
+                </button>
               </div>
             );
           })

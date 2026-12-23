@@ -55,6 +55,10 @@ export function canonicalEmotionIds(value: unknown): string[] {
   return [...ordered, ...[...selected].sort()];
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function sanitizeSeed(value: unknown, fallback: number | null): number | null {
   if (value === null) return null;
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -83,9 +87,9 @@ export function sanitizeStability(
   value: unknown,
   fallback: StabilitySettings = DEFAULT_STABILITY
 ): StabilitySettings {
-  const raw = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  const raw = isRecord(value) ? value : {};
   const pickBool = (key: keyof StabilitySettings, fb: boolean): boolean =>
-    typeof raw[key] === 'boolean' ? (raw[key] as boolean) : fb;
+    typeof raw[key] === 'boolean' ? raw[key] : fb;
 
   const rawCandidates = typeof raw.candidates === 'number' ? raw.candidates : fallback.candidates;
   const rawCap =
@@ -152,15 +156,18 @@ function clampSliderValue(value: unknown, min: number, max: number): number {
  */
 export function stabilityIdentitySource(source: StabilitySeedSource): string {
   const controls = source.controls ?? ({} as VoiceControls);
-  const isMulti = source.mode === 'multi';
-  const speakers =
-    isMulti && Array.isArray(source.speakers)
-      ? source.speakers.slice(0, 2).map((s, i) => ({
-          label: canonicalizeText(s?.label) || `s${i + 1}`,
-          voiceName: canonicalizeText(s?.voiceName),
-          styleNote: canonicalizeText(s?.styleNote),
-        }))
-      : [];
+  const isMulti =
+    source.mode === 'multi' && Array.isArray(source.speakers) && source.speakers.length >= 2;
+  const speakers = isMulti
+    ? source.speakers.slice(0, 2).map((s, i) => ({
+        label:
+          canonicalizeText(s?.label) ||
+          canonicalizeText(s?.id) ||
+          `Speaker${i + 1}`,
+        voiceName: canonicalizeText(s?.voiceName),
+        styleNote: canonicalizeText(s?.styleNote),
+      }))
+    : [];
   return JSON.stringify({
     model: canonicalizeText(source.model),
     mode: source.mode,
@@ -267,8 +274,8 @@ export function resolveStabilityRuntime(params: StabilityRuntimeParams): Stabili
 }
 
 export function isValidFingerprint(value: unknown): value is VoiceFingerprint {
-  if (!value || typeof value !== 'object') return false;
-  const fp = value as Partial<VoiceFingerprint>;
+  if (!isRecord(value)) return false;
+  if (value.version !== 1) return false;
   const numericFields: Array<keyof VoiceFingerprint> = [
     'durationSec',
     'rmsDb',
@@ -279,12 +286,22 @@ export function isValidFingerprint(value: unknown): value is VoiceFingerprint {
     'pitchIqrSemitones',
   ];
   for (const field of numericFields) {
-    const v = fp[field];
+    const v = value[field];
     if (typeof v !== 'number' || !Number.isFinite(v)) return false;
   }
-  if (!Array.isArray(fp.bandEnergies)) return false;
-  if (fp.bandEnergies.length !== FINGERPRINT_BAND_COUNT) return false;
-  return fp.bandEnergies.every((n) => typeof n === 'number' && Number.isFinite(n));
+  const nonNegativeFields: Array<keyof VoiceFingerprint> = [
+    'durationSec',
+    'spectralCentroidHz',
+    'zcr',
+    'pitchMedianHz',
+    'pitchIqrSemitones',
+  ];
+  for (const field of nonNegativeFields) {
+    if ((value[field] as number) < 0) return false;
+  }
+  if (!Array.isArray(value.bandEnergies)) return false;
+  if (value.bandEnergies.length !== FINGERPRINT_BAND_COUNT) return false;
+  return value.bandEnergies.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
 }
 
 /**
@@ -320,15 +337,15 @@ export function fingerprintDistance(
 
   const pitchVarTerm = Math.min(1, Math.abs(a.pitchIqrSemitones - b.pitchIqrSemitones) / 4);
   const zcrTerm = Math.min(1, Math.abs(a.zcr - b.zcr) / 0.1);
-  const rmsTerm = Math.min(1, Math.abs(a.rmsDb - b.rmsDb) / 12);
 
+  // Exclude loudness (rmsDb) as documented: normalize remaining weights (sum 0.94 -> 1.0)
   const weighted =
-    bandTerm * 0.5 +
-    centroidTerm * 0.2 +
-    pitchTerm * 0.12 +
-    pitchVarTerm * 0.06 +
-    zcrTerm * 0.06 +
-    rmsTerm * 0.06;
+    (bandTerm * 0.5 +
+      centroidTerm * 0.2 +
+      pitchTerm * 0.12 +
+      pitchVarTerm * 0.06 +
+      zcrTerm * 0.06) /
+    0.94;
 
   return Number(Math.max(0, Math.min(1, weighted)).toFixed(4));
 }

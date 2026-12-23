@@ -9,11 +9,18 @@ export interface NormalizedWav {
   bitDepth: number;
 }
 
+export interface RawAudioMetrics {
+  rmsDb: number;
+  peakDb: number;
+  clippingRatio: number;
+}
+
 export interface ExtractedWav {
   pcm: Buffer;
   sampleRate: number;
   channels: number;
   bitDepth: number;
+  audioFormat: number;
 }
 
 export interface ProcessedDatasetWav {
@@ -48,7 +55,8 @@ function inspectWavBuffer(buf: Buffer): NormalizedWav {
   let channels = 1;
   let sampleRate = 24000;
   let bitDepth = 16;
-  let dataSize = Math.max(0, buf.length - 44);
+  let dataSize = 0;
+  let foundFmt = false;
   let foundData = false;
 
   let offset = 12;
@@ -61,11 +69,13 @@ function inspectWavBuffer(buf: Buffer): NormalizedWav {
       channels = buf.readUInt16LE(dataStart + 2) || 1;
       sampleRate = buf.readUInt32LE(dataStart + 4) || 24000;
       bitDepth = buf.readUInt16LE(dataStart + 14) || 16;
-    } else if (chunkId === 'data') {
+      foundFmt = true;
+      if (foundData) break;
+    } else if (chunkId === 'data' && !foundData) {
       const available = Math.max(0, buf.length - dataStart);
       dataSize = chunkSize === 0xffffffff || chunkSize > available ? available : chunkSize;
       foundData = true;
-      break;
+      if (foundFmt) break;
     }
 
     if (chunkSize === 0xffffffff) {
@@ -144,10 +154,12 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
     throw new Error('有効な RIFF/WAVE バッファではありません。');
   }
 
+  let audioFormat = 1;
   let sampleRate = 24000;
   let channels = 1;
   let bitDepth = 16;
   let pcm: Buffer | null = null;
+  let foundFmt = false;
 
   let offset = 12;
   while (offset + 8 <= wavBuffer.length) {
@@ -156,14 +168,17 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
     const dataStart = offset + 8;
 
     if (chunkId === 'fmt ' && dataStart + 16 <= wavBuffer.length) {
+      audioFormat = wavBuffer.readUInt16LE(dataStart);
       channels = wavBuffer.readUInt16LE(dataStart + 2) || 1;
       sampleRate = wavBuffer.readUInt32LE(dataStart + 4) || 24000;
       bitDepth = wavBuffer.readUInt16LE(dataStart + 14) || 16;
-    } else if (chunkId === 'data') {
+      foundFmt = true;
+      if (pcm) break;
+    } else if (chunkId === 'data' && !pcm) {
       const available = Math.max(0, wavBuffer.length - dataStart);
       const effectiveSize = chunkSize === 0xffffffff || chunkSize > available ? available : chunkSize;
       pcm = wavBuffer.subarray(dataStart, dataStart + effectiveSize);
-      break;
+      if (foundFmt) break;
     }
 
     if (chunkSize === 0xffffffff) {
@@ -177,12 +192,13 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
   }
 
   // Ensure even byte length for 16-bit PCM
-  const alignedLength = bitDepth === 16 ? pcm.length - (pcm.length % 2) : pcm.length;
+  const alignedLength = audioFormat === 1 && bitDepth === 16 ? pcm.length - (pcm.length % 2) : pcm.length;
   return {
     pcm: pcm.subarray(0, alignedLength),
     sampleRate,
     channels,
     bitDepth,
+    audioFormat,
   };
 }
 
@@ -198,15 +214,19 @@ function linearToDb(value: number): number {
  * 3. Peak-normalizes non-silent audio to -1 dBFS.
  * 4. Emits quality flags for downstream retry/review.
  */
-export function postProcessDatasetWav(wavBuffer: Buffer, textLength: number): ProcessedDatasetWav {
-  const { pcm, sampleRate, channels, bitDepth } = extractPcmFromWav(wavBuffer);
-  if (bitDepth !== 16 || channels !== 1) {
+export function postProcessDatasetWav(
+  wavBuffer: Buffer,
+  textLength: number,
+  rawMetricsOverride?: RawAudioMetrics
+): ProcessedDatasetWav {
+  const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
+  if (audioFormat !== 1 || bitDepth !== 16 || channels !== 1) {
     const inspected = inspectWavBuffer(wavBuffer);
     return {
       wav: inspected,
-      rmsDb: -96,
-      peakDb: -96,
-      clippingRatio: 0,
+      rmsDb: rawMetricsOverride?.rmsDb ?? -96,
+      peakDb: rawMetricsOverride?.peakDb ?? -96,
+      clippingRatio: rawMetricsOverride?.clippingRatio ?? 0,
       flags: [],
     };
   }
@@ -215,30 +235,39 @@ export function postProcessDatasetWav(wavBuffer: Buffer, textLength: number): Pr
   if (totalSamples === 0) {
     return {
       wav: wrapPcmAsWav(Buffer.alloc(0), sampleRate, 1, 16),
-      rmsDb: -96,
-      peakDb: -96,
-      clippingRatio: 0,
+      rmsDb: rawMetricsOverride?.rmsDb ?? -96,
+      peakDb: rawMetricsOverride?.peakDb ?? -96,
+      clippingRatio: rawMetricsOverride?.clippingRatio ?? 0,
       flags: ['near_silent', 'too_short'],
     };
   }
 
-  // Step 1: Measure raw signal stats BEFORE normalization
-  let sumSq = 0;
-  let rawPeak = 0;
-  let clippedCount = 0;
-  for (let i = 0; i < totalSamples; i++) {
-    const sample = pcm.readInt16LE(i * 2);
-    const abs = Math.abs(sample);
-    if (abs > rawPeak) rawPeak = abs;
-    if (abs >= 32760) clippedCount += 1;
-    sumSq += sample * sample;
-  }
+  // Step 1: Measure raw signal stats BEFORE normalization (or reuse pre-mastering metrics)
+  let rmsDb: number;
+  let peakDb: number;
+  let clippingRatio: number;
+  if (rawMetricsOverride) {
+    rmsDb = rawMetricsOverride.rmsDb;
+    peakDb = rawMetricsOverride.peakDb;
+    clippingRatio = rawMetricsOverride.clippingRatio;
+  } else {
+    let sumSq = 0;
+    let rawPeak = 0;
+    let clippedCount = 0;
+    for (let i = 0; i < totalSamples; i++) {
+      const sample = pcm.readInt16LE(i * 2);
+      const abs = Math.abs(sample);
+      if (abs > rawPeak) rawPeak = abs;
+      if (abs >= 32760) clippedCount += 1;
+      sumSq += sample * sample;
+    }
 
-  const rawRms = Math.sqrt(sumSq / totalSamples) / 32768;
-  const rawPeakNorm = rawPeak / 32768;
-  const rmsDb = linearToDb(rawRms);
-  const peakDb = linearToDb(rawPeakNorm);
-  const clippingRatio = Number((clippedCount / totalSamples).toFixed(6));
+    const rawRms = Math.sqrt(sumSq / totalSamples) / 32768;
+    const rawPeakNorm = rawPeak / 32768;
+    rmsDb = linearToDb(rawRms);
+    peakDb = linearToDb(rawPeakNorm);
+    clippingRatio = Number((clippedCount / totalSamples).toFixed(6));
+  }
 
   // Step 2: Trim leading/trailing silence using 10ms RMS windows (-45 dBFS threshold)
   const windowSamples = Math.max(1, Math.round(sampleRate * 0.01));
@@ -318,9 +347,14 @@ export function concatWavsWithSilence(
 
   for (let i = 0; i < wavBuffers.length; i++) {
     const extracted = extractPcmFromWav(wavBuffers[i]);
-    if (extracted.sampleRate !== sampleRate || extracted.channels !== 1 || extracted.bitDepth !== 16) {
+    if (
+      extracted.audioFormat !== 1 ||
+      extracted.sampleRate !== sampleRate ||
+      extracted.channels !== 1 ||
+      extracted.bitDepth !== 16
+    ) {
       throw new Error(
-        `結合対象のWAV形式が一致しません (${extracted.sampleRate}Hz/${extracted.channels}ch/${extracted.bitDepth}bit != ${sampleRate}Hz/1ch/16bit)`
+        `結合対象のWAV形式が一致しません (${extracted.sampleRate}Hz/${extracted.channels}ch/${extracted.bitDepth}bit/fmt${extracted.audioFormat} != ${sampleRate}Hz/1ch/16bit/fmt1)`
       );
     }
     if (i > 0 && silenceBytes > 0) {
@@ -333,16 +367,23 @@ export function concatWavsWithSilence(
 }
 
 let cachedHasFfmpeg: boolean | null = null;
+let cachedFalseUntil = 0;
+const FFMPEG_NEGATIVE_CACHE_TTL_MS = 30_000;
 
 /**
- * Detects whether ffmpeg is available on PATH. Cached for the process lifetime.
+ * Detects whether ffmpeg is available on PATH.
+ * Positive detections are cached for the process lifetime; negative detections
+ * expire after a short TTL so transient probe failures or later installs recover.
  */
 export async function detectFfmpeg(): Promise<boolean> {
-  if (cachedHasFfmpeg !== null) {
-    return cachedHasFfmpeg;
+  if (cachedHasFfmpeg === true) {
+    return true;
+  }
+  if (cachedHasFfmpeg === false && Date.now() < cachedFalseUntil) {
+    return false;
   }
 
-  cachedHasFfmpeg = await new Promise<boolean>((resolve) => {
+  const detected = await new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
@@ -369,7 +410,9 @@ export async function detectFfmpeg(): Promise<boolean> {
     }
   });
 
-  return cachedHasFfmpeg;
+  cachedHasFfmpeg = detected;
+  cachedFalseUntil = detected ? 0 : Date.now() + FFMPEG_NEGATIVE_CACHE_TTL_MS;
+  return detected;
 }
 
 function createAbortError(message = '処理が中断されました。'): Error {
@@ -395,7 +438,12 @@ export async function resampleWavWithFfmpeg(
   }
 
   const src = extractPcmFromWav(wavBuffer);
-  if (src.sampleRate === targetSampleRate && src.channels === 1 && src.bitDepth === 16) {
+  if (
+    src.audioFormat === 1 &&
+    src.sampleRate === targetSampleRate &&
+    src.channels === 1 &&
+    src.bitDepth === 16
+  ) {
     return wavBuffer;
   }
 
@@ -515,6 +563,8 @@ export interface VoiceConsistencyResult {
   /** Seconds removed from the head / tail */
   trimmedLeadingSec: number;
   trimmedTrailingSec: number;
+  /** Raw signal metrics measured BEFORE mastering gain scaling */
+  rawMetrics?: RawAudioMetrics;
   /** True when mastering actually rewrote the samples */
   applied: boolean;
 }
@@ -540,7 +590,7 @@ export function masterVoiceConsistency(
   const paddingMs = options.paddingMs ?? 60;
   const fadeMs = options.fadeMs ?? 6;
 
-  const { pcm, sampleRate, channels, bitDepth } = extractPcmFromWav(wavBuffer);
+  const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
   const inspected = inspectWavBuffer(wavBuffer);
 
   const skipped: VoiceConsistencyResult = {
@@ -554,7 +604,7 @@ export function masterVoiceConsistency(
     applied: false,
   };
 
-  if (bitDepth !== 16 || channels < 1) {
+  if (audioFormat !== 1 || bitDepth !== 16 || channels < 1) {
     return skipped;
   }
 
@@ -563,15 +613,31 @@ export function masterVoiceConsistency(
     return skipped;
   }
 
-  // Downmix to mono float samples
+  // Downmix to mono float samples while recording pre-mastering raw metrics
   const mono = new Float64Array(frameCount);
+  let rawSumSq = 0;
+  let rawPeakAbs = 0;
+  let rawClippedCount = 0;
   for (let i = 0; i < frameCount; i++) {
     let sum = 0;
+    let frameClipped = false;
     for (let c = 0; c < channels; c++) {
-      sum += pcm.readInt16LE((i * channels + c) * 2) / 32768;
+      const sample = pcm.readInt16LE((i * channels + c) * 2);
+      const abs = Math.abs(sample);
+      if (abs >= 32760) frameClipped = true;
+      if (abs > rawPeakAbs) rawPeakAbs = abs;
+      sum += sample / 32768;
     }
-    mono[i] = sum / channels;
+    if (frameClipped) rawClippedCount += 1;
+    const avg = sum / channels;
+    mono[i] = avg;
+    rawSumSq += avg * avg;
   }
+  const rawMetrics: RawAudioMetrics = {
+    rmsDb: linearToDb(Math.sqrt(rawSumSq / frameCount)),
+    peakDb: linearToDb(rawPeakAbs / 32768),
+    clippingRatio: Number((rawClippedCount / frameCount).toFixed(6)),
+  };
 
   // 1. Trim silence with 10ms frames
   let start = 0;
@@ -659,6 +725,7 @@ export function masterVoiceConsistency(
     dcOffset: Number(mean.toFixed(6)),
     trimmedLeadingSec: Number((start / sampleRate).toFixed(4)),
     trimmedTrailingSec: Number(((frameCount - end) / sampleRate).toFixed(4)),
+    rawMetrics,
     applied: true,
   };
 }

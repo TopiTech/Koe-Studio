@@ -1,5 +1,5 @@
 import { Keyboard, X } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 
 interface ShortcutsModalProps {
   onClose: () => void;
@@ -16,6 +16,8 @@ const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string }> = [
 ];
 
 export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
+  const backdropMouseDownRef = useRef(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -32,7 +34,15 @@ export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="shortcuts-modal-title"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div className="modal-card modal-narrow" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">

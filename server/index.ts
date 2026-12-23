@@ -10,7 +10,6 @@ import type {
   DatasetFormatId,
   DesignVoiceRequest,
   GenerateTtsRequest,
-  StabilitySettings,
 } from '../shared/types';
 import { detectFfmpeg } from './audio';
 import {
@@ -27,25 +26,39 @@ import {
   listAvailableTtsModels,
   listCustomVoices,
 } from './gemini';
-import { LocalStore } from './store';
+import { LocalStore, StoreValidationError } from './store';
 import { generateStabilizedTts } from './ttsService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const MAX_IMPORT_PRESETS = 500;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function parseHostHeaderHostname(hostHeader: string): string | null {
+  try {
+    return new URL(`http://${hostHeader}`).hostname;
+  } catch {
+    return null;
+  }
+}
 
 function sendDatasetError(res: express.Response, err: unknown, fallback: string): void {
   if (err instanceof DatasetHttpError) {
     res.status(err.status).json({ error: err.message });
     return;
   }
-  const message = err instanceof Error ? err.message : fallback;
-  res.status(500).json({ error: message });
+  console.error(fallback, err);
+  res.status(500).json({ error: fallback });
 }
 
 function mapGeminiErrorStatus(err: GeminiApiError): number {
-  if (err.message.includes('GEMINI_API_KEY')) return 500;
+  if (err.code === 'MISSING_API_KEY') return 500;
   if (err.status === 408) return 504;
   if (err.status === 0) return 502;
   if (err.status >= 400 && err.status < 600) return err.status;
@@ -57,8 +70,17 @@ function sendGeminiError(res: express.Response, err: unknown, fallback: string):
     res.status(mapGeminiErrorStatus(err)).json({ error: err.message });
     return;
   }
-  const message = err instanceof Error ? err.message : fallback;
-  res.status(500).json({ error: message });
+  console.error(fallback, err);
+  res.status(500).json({ error: fallback });
+}
+
+function sendStoreError(res: express.Response, err: unknown, fallback: string): void {
+  if (err instanceof StoreValidationError) {
+    res.status(400).json({ error: err.message });
+    return;
+  }
+  console.error(fallback, err);
+  res.status(500).json({ error: fallback });
 }
 
 async function fileAccessible(filePath: string): Promise<boolean> {
@@ -139,6 +161,14 @@ function toGenerateTtsRequest(body: Record<string, unknown>): GenerateTtsRequest
       }))
     : [];
 
+  if (body.mode === 'multi' && speakers.length >= 2) {
+    const first = (speakers[0].label.trim() || speakers[0].id.trim() || 'Speaker1').toLowerCase();
+    const second = (speakers[1].label.trim() || speakers[1].id.trim() || 'Speaker2').toLowerCase();
+    if (first === second) {
+      return '2話者モードでは異なる話者名を指定してください';
+    }
+  }
+
   return {
     presetId: typeof body.presetId === 'string' ? body.presetId : null,
     presetName: typeof body.presetName === 'string' ? body.presetName : undefined,
@@ -149,7 +179,7 @@ function toGenerateTtsRequest(body: Record<string, unknown>): GenerateTtsRequest
     speakers,
     temperature:
       typeof body.temperature === 'number' && Number.isFinite(body.temperature)
-        ? body.temperature
+        ? Math.max(0, Math.min(2, Number(body.temperature.toFixed(2))))
         : 0.7,
     useTemperature: Boolean(body.useTemperature),
     controls,
@@ -176,10 +206,36 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
   app.locals.datasetManager = datasetManager;
   app.locals.datasetReady = datasetReady;
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const hostHeader = req.headers.host;
+    if (typeof hostHeader === 'string' && hostHeader.trim()) {
+      const hostname = parseHostHeaderHostname(hostHeader.trim());
+      if (!hostname || !isLoopbackHostname(hostname)) {
+        res.status(403).json({ error: 'ローカルホスト以外からのアクセスは許可されていません' });
+        return;
+      }
+    }
+
+    if (req.path.startsWith('/api/') && STATE_CHANGING_METHODS.has(req.method)) {
+      const originHeader = req.headers.origin;
+      if (typeof originHeader === 'string' && originHeader.trim()) {
+        try {
+          const originHost = new URL(originHeader).hostname;
+          if (!isLoopbackHostname(originHost)) {
+            res.status(403).json({ error: '外部オリジンからの変更リクエストは許可されていません' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: '不正な Origin ヘッダーです' });
+          return;
+        }
+      }
+    }
+
     next();
   });
 
@@ -195,7 +251,8 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         models,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'ヘルスチェックに失敗しました' });
+      console.error('Health check failed:', err);
+      res.status(500).json({ error: 'ヘルスチェックに失敗しました' });
     }
   });
 
@@ -204,7 +261,8 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const voices = await listCustomVoices();
       res.json({ voices });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'カスタムボイスの取得に失敗しました' });
+      console.error('Failed to list custom voices:', err);
+      res.status(500).json({ error: 'カスタムボイスの取得に失敗しました' });
     }
   });
 
@@ -235,7 +293,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const presets = await store.listPresets();
       res.json({ presets });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'プリセットの読み込みに失敗しました' });
+      sendStoreError(res, err, 'プリセットの読み込みに失敗しました');
     }
   });
 
@@ -248,7 +306,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const preset = await store.createPreset(req.body);
       res.status(201).json({ preset });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'プリセットの作成に失敗しました' });
+      sendStoreError(res, err, 'プリセットの作成に失敗しました');
     }
   });
 
@@ -265,7 +323,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       }
       res.json({ preset: updated });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'プリセットの更新に失敗しました' });
+      sendStoreError(res, err, 'プリセットの更新に失敗しました');
     }
   });
 
@@ -278,7 +336,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       }
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'プリセットの削除に失敗しました' });
+      sendStoreError(res, err, 'プリセットの削除に失敗しました');
     }
   });
 
@@ -288,14 +346,18 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         res.status(400).json({ error: 'presets 配列が必要です' });
         return;
       }
+      if (req.body.replace !== undefined && typeof req.body.replace !== 'boolean') {
+        res.status(400).json({ error: 'replace は boolean である必要があります' });
+        return;
+      }
       if (req.body.presets.length > MAX_IMPORT_PRESETS) {
         res.status(400).json({ error: `一度にインポートできるプリセットは最大 ${MAX_IMPORT_PRESETS} 件です` });
         return;
       }
-      const presets = await store.importPresets(req.body.presets, Boolean(req.body.replace));
+      const presets = await store.importPresets(req.body.presets, req.body.replace === true);
       res.json({ presets });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'インポートに失敗しました' });
+      sendStoreError(res, err, 'インポートに失敗しました');
     }
   });
 
@@ -304,7 +366,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const takes = await store.listTakes();
       res.json({ takes });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '履歴の読み込みに失敗しました' });
+      sendStoreError(res, err, '履歴の読み込みに失敗しました');
     }
   });
 
@@ -317,7 +379,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       }
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'テイクの削除に失敗しました' });
+      sendStoreError(res, err, 'テイクの削除に失敗しました');
     }
   });
 
@@ -328,9 +390,10 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         res.status(404).json({ error: '音声ファイルが見つかりません' });
         return;
       }
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
       sendAudioFile(res, filePath);
-    } catch {
+    } catch (err) {
+      console.error('Failed to serve audio file:', err);
       res.status(500).json({ error: '音声ファイルの読み込みに失敗しました' });
     }
   });
@@ -364,7 +427,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
           const presets = await store.listPresets();
           const preset = presets.find((p) => p.id === normalizedReq.presetId);
           if (preset?.stability) {
-            normalizedReq.stability = preset.stability as StabilitySettings;
+            normalizedReq.stability = preset.stability;
           }
         } catch {
           // Preset lookup is best-effort; generation continues unstabilized.
@@ -531,8 +594,10 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         res.status(404).json({ error: '音声ファイルが見つかりません' });
         return;
       }
+      res.setHeader('Cache-Control', 'no-store');
       sendAudioFile(res, filePath);
-    } catch {
+    } catch (err) {
+      console.error('Failed to serve dataset utterance wav:', err);
       res.status(500).json({ error: '音声ファイルの読み込みに失敗しました' });
     }
   });
@@ -548,34 +613,51 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
 
     try {
       await datasetReady;
-      const rawFormats = typeof req.query.formats === 'string' ? req.query.formats : '';
       let formats: DatasetFormatId[] | undefined;
-      if (rawFormats.trim().length > 0) {
-        const tokens = rawFormats
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const invalid = tokens.find((t) => !isValidDatasetFormatId(t));
-        if (invalid) {
-          res.status(400).json({ error: `不正な出力形式が指定されました: ${invalid}` });
+      if (req.query.formats !== undefined) {
+        if (typeof req.query.formats !== 'string') {
+          res.status(400).json({ error: 'formats パラメータはカンマ区切りの文字列で指定してください' });
           return;
         }
-        formats = tokens.filter((s): s is DatasetFormatId => isValidDatasetFormatId(s));
-        if (formats.length === 0) {
-          res.status(400).json({ error: 'ダウンロードする出力ツールを1つ以上選択してください。' });
+        if (req.query.formats.trim().length > 0) {
+          const tokens = req.query.formats
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const invalid = tokens.find((t) => !isValidDatasetFormatId(t));
+          if (invalid) {
+            res.status(400).json({ error: `不正な出力形式が指定されました: ${invalid}` });
+            return;
+          }
+          formats = tokens.filter((s): s is DatasetFormatId => isValidDatasetFormatId(s));
+          if (formats.length === 0) {
+            res.status(400).json({ error: 'ダウンロードする出力ツールを1つ以上選択してください。' });
+            return;
+          }
+        }
+      }
+
+      let sbv2SampleRate: 24000 | 44100 | undefined;
+      if (req.query.sbv2Rate !== undefined && req.query.sbv2Rate !== '') {
+        const rawSbv2Rate = Number(req.query.sbv2Rate);
+        if (rawSbv2Rate === 44100 || rawSbv2Rate === 24000) {
+          sbv2SampleRate = rawSbv2Rate;
+        } else {
+          res.status(400).json({ error: 'sbv2Rate は 24000 または 44100 である必要があります' });
           return;
         }
       }
 
-      const rawSbv2Rate = Number(req.query.sbv2Rate);
-      const sbv2SampleRate =
-        rawSbv2Rate === 44100 ? 44100 : rawSbv2Rate === 24000 ? 24000 : undefined;
-
-      const rawRvcRate = Number(req.query.rvcRate);
-      const rvcSampleRate =
-        rawRvcRate === 40000 || rawRvcRate === 48000 || rawRvcRate === 24000
-          ? rawRvcRate
-          : undefined;
+      let rvcSampleRate: 24000 | 40000 | 48000 | undefined;
+      if (req.query.rvcRate !== undefined && req.query.rvcRate !== '') {
+        const rawRvcRate = Number(req.query.rvcRate);
+        if (rawRvcRate === 24000 || rawRvcRate === 40000 || rawRvcRate === 48000) {
+          rvcSampleRate = rawRvcRate;
+        } else {
+          res.status(400).json({ error: 'rvcRate は 24000, 40000, 48000 のいずれかである必要があります' });
+          return;
+        }
+      }
 
       const speakerSlug =
         typeof req.query.speakerSlug === 'string' ? req.query.speakerSlug : undefined;

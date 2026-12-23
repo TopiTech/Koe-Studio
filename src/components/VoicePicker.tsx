@@ -12,6 +12,7 @@ interface VoicePickerProps {
   onDesignVoice: (displayName: string, prompt: string) => Promise<boolean>;
   onDeleteCustomVoice: (voiceId: string) => Promise<void>;
   auditioningVoice: string | null;
+  deletingVoiceId: string | null;
   designingVoice: boolean;
   compactLabel?: string;
 }
@@ -37,6 +38,7 @@ export function VoicePicker({
   onDesignVoice,
   onDeleteCustomVoice,
   auditioningVoice,
+  deletingVoiceId,
   designingVoice,
   compactLabel,
 }: VoicePickerProps) {
@@ -48,7 +50,6 @@ export function VoicePicker({
   const [showCreator, setShowCreator] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPrompt, setNewPrompt] = useState('');
-  const [deletingVoiceId, setDeletingVoiceId] = useState<string | null>(null);
 
   const customMatch = customVoices.find((v) => v.id === selectedVoice);
   const prebuiltMatch = PREBUILT_VOICES.find(
@@ -93,14 +94,9 @@ export function VoicePicker({
     setCategory('custom');
   };
 
-  const handleDeleteClick = async (voiceId: string) => {
+  const handleDeleteClick = (voiceId: string) => {
     if (deletingVoiceId !== null) return;
-    setDeletingVoiceId(voiceId);
-    try {
-      await onDeleteCustomVoice(voiceId);
-    } finally {
-      setDeletingVoiceId((prev) => (prev === voiceId ? null : prev));
-    }
+    void onDeleteCustomVoice(voiceId);
   };
 
   return (
@@ -249,60 +245,49 @@ export function VoicePicker({
                 const isSelected = voice.id === selectedVoice;
                 const isAuditioning = auditioningVoice === voice.id;
                 return (
-                  <div
-                    key={voice.id}
-                    className={`voice-card ${isSelected ? 'selected' : ''}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectVoice(voice.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectVoice(voice.id);
-                      }
-                    }}
-                  >
-                    <div className="voice-card-top">
+                  <div key={voice.id} className={`voice-card ${isSelected ? 'selected' : ''}`}>
+                    <button
+                      type="button"
+                      className="voice-card-select custom"
+                      onClick={() => onSelectVoice(voice.id)}
+                      aria-pressed={isSelected}
+                    >
                       <span className="voice-card-name">{voice.displayName}</span>
-                      <div className="voice-card-actions">
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: '2px 4px' }}
-                          disabled={auditioningVoice !== null}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onAuditionVoice(voice.id, voice.displayName);
-                          }}
-                          title={`${voice.displayName} を試聴`}
-                        >
-                          {isAuditioning ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: '2px 4px' }}
-                          disabled={deletingVoiceId !== null}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteClick(voice.id);
-                          }}
-                          title="このカスタムボイスを削除"
-                        >
-                          {deletingVoiceId === voice.id ? (
-                            <Loader2 size={12} className="spin" />
-                          ) : (
-                            <Trash2 size={12} />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      <span className="badge badge-accent">0から作成</span>
-                      <span className="badge mono">{voice.id.slice(0, 12)}</span>
-                    </div>
-                    <div className="voice-card-summary" style={{ maxHeight: 34, overflow: 'hidden' }}>
-                      {voice.prompt || 'カスタムボイス'}
+                      <span className="voice-card-badges">
+                        <span className="badge badge-accent">0から作成</span>
+                        <span className="badge mono">{voice.id.slice(0, 12)}</span>
+                      </span>
+                      <span className="voice-card-summary" style={{ maxHeight: 34, overflow: 'hidden' }}>
+                        {voice.prompt || 'カスタムボイス'}
+                      </span>
+                    </button>
+                    <div className="voice-card-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 4px' }}
+                        disabled={auditioningVoice !== null}
+                        onClick={() => onAuditionVoice(voice.id, voice.displayName)}
+                        title={`${voice.displayName} を試聴`}
+                        aria-label={`${voice.displayName} を試聴`}
+                      >
+                        {isAuditioning ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 4px' }}
+                        disabled={deletingVoiceId !== null}
+                        onClick={() => handleDeleteClick(voice.id)}
+                        title="このカスタムボイスを削除"
+                        aria-label={`${voice.displayName} を削除`}
+                      >
+                        {deletingVoiceId === voice.id ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : (
+                          <Trash2 size={12} />
+                        )}
+                      </button>
                     </div>
                   </div>
                 );
@@ -312,40 +297,33 @@ export function VoicePicker({
               const isSelected = voice.name.toLowerCase() === selectedVoice.toLowerCase();
               const isAuditioning = auditioningVoice === voice.name;
               return (
-                <div
-                  key={voice.name}
-                  className={`voice-card ${isSelected ? 'selected' : ''}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectVoice(voice.name)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectVoice(voice.name);
-                    }
-                  }}
-                >
-                  <div className="voice-card-top">
+                <div key={voice.name} className={`voice-card ${isSelected ? 'selected' : ''}`}>
+                  <button
+                    type="button"
+                    className="voice-card-select"
+                    onClick={() => onSelectVoice(voice.name)}
+                    aria-pressed={isSelected}
+                  >
                     <span className="voice-card-name">{voice.name}</span>
+                    <span className="voice-card-badges">
+                      <span className="badge badge-accent">{voice.traitJa}</span>
+                      <span className="badge">{voice.traitEn}</span>
+                    </span>
+                    <span className="voice-card-summary">{voice.summary}</span>
+                  </button>
+                  <div className="voice-card-actions">
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm touch-icon-button"
                       style={{ padding: '2px 5px' }}
                       disabled={auditioningVoice !== null}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onAuditionVoice(voice.name, voice.name);
-                      }}
+                      onClick={() => onAuditionVoice(voice.name, voice.name)}
                       title={`${voice.name} を試聴`}
+                      aria-label={`${voice.name} を試聴`}
                     >
                       {isAuditioning ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
                     </button>
                   </div>
-                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                    <span className="badge badge-accent">{voice.traitJa}</span>
-                    <span className="badge">{voice.traitEn}</span>
-                  </div>
-                  <div className="voice-card-summary">{voice.summary}</div>
                 </div>
               );
             })}

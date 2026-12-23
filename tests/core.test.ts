@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { normalizeGeminiAudioToWav, wrapPcmAsWav } from '../server/audio';
-import { LocalStore } from '../server/store';
+import { generateGeminiTts, parseGeminiErrorResponse } from '../server/gemini';
+import { LocalStore, StoreValidationError } from '../server/store';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import {
   buildGeminiTtsPayload,
   clampSlider,
   compileStyleInstruction,
+  isGemini38Family,
   parseDialogueScript,
 } from '../shared/promptCompiler';
 
@@ -192,6 +194,102 @@ describe('promptCompiler', () => {
       },
     });
   });
+
+  it('matches Gemini 3.8/3.1 family case-insensitively and rejects traversal model IDs', async () => {
+    expect(isGemini38Family('GEMINI-3.8-flash-tts')).toBe(true);
+    expect(isGemini38Family('gemini-3.1-flash-tts-preview')).toBe(true);
+    expect(isGemini38Family('gemini-2.5-flash-preview-tts')).toBe(false);
+
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    try {
+      await expect(
+        generateGeminiTts({
+          model: '../models',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          temperature: 0.5,
+          useTemperature: true,
+          controls: DEFAULT_CONTROLS,
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          script: 'テスト',
+        })
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        generateGeminiTts({
+          model: '..',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          temperature: 0.5,
+          useTemperature: true,
+          controls: DEFAULT_CONTROLS,
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          script: 'テスト',
+        })
+      ).rejects.toMatchObject({ status: 400 });
+    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
+
+    const arrayErr = parseGeminiErrorResponse(500, null, ['not-an-object']);
+    expect(arrayErr.status).toBe(500);
+    expect(arrayErr.retryable).toBe(true);
+  });
+
+  it('propagates AbortError instead of swallowing it during response body parsing', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    const controller = new AbortController();
+    globalThis.fetch = async (_input, init) =>
+      new Response(
+        new ReadableStream({
+          start(streamController) {
+            const abortStream = () => {
+              const err = new Error('aborted during body read');
+              err.name = 'AbortError';
+              streamController.error(err);
+            };
+            if (init?.signal?.aborted) {
+              abortStream();
+            } else {
+              init?.signal?.addEventListener('abort', abortStream, { once: true });
+              queueMicrotask(() => controller.abort());
+            }
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    try {
+      await expect(
+        generateGeminiTts(
+          {
+            model: 'gemini-3.8-flash-tts',
+            mode: 'single',
+            voiceName: 'Kore',
+            speakers: [],
+            temperature: 0.5,
+            useTemperature: true,
+            controls: DEFAULT_CONTROLS,
+            useManualStyleOverride: false,
+            manualStyleOverride: '',
+            script: 'テスト',
+          },
+          { signal: controller.signal }
+        )
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
+  });
 });
 
 describe('audio normalization', () => {
@@ -315,5 +413,43 @@ describe('LocalStore', () => {
 
     const dataFiles = await fs.readdir(path.join(tmp, 'data'));
     expect(dataFiles.filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('normalizes malformed legacy store files, sanitizes unsafe IDs/dates, and throws StoreValidationError', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-malformed-'));
+    tempDirs.push(tmp);
+    await fs.mkdir(path.join(tmp, 'data'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmp, 'data', 'presets.json'),
+      JSON.stringify([
+        null,
+        'bad-entry',
+        {
+          id: '../unsafe',
+          createdAt: 'not-a-date',
+          updatedAt: 'also-invalid',
+        },
+      ]),
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(tmp, 'data', 'history.json'),
+      JSON.stringify([null, { id: 'broken' }]),
+      'utf8'
+    );
+
+    const store = new LocalStore(tmp);
+    const presets = await store.listPresets();
+    expect(presets).toHaveLength(1);
+    expect(presets[0].id).toMatch(/^preset-/);
+    expect(presets[0].name).toBe('保存済みプリセット');
+    expect(typeof presets[0].sampleText).toBe('string');
+    expect(Number.isNaN(Date.parse(presets[0].updatedAt))).toBe(false);
+    expect(await store.listTakes()).toEqual([]);
+
+    const unsafeCreated = await store.createPreset({ id: 'a/b', name: 'SafeId' });
+    expect(unsafeCreated.id).toMatch(/^preset-/);
+    await expect(store.createPreset('not-an-object')).rejects.toBeInstanceOf(StoreValidationError);
+    await expect(store.importPresets(['bad'])).rejects.toBeInstanceOf(StoreValidationError);
   });
 });

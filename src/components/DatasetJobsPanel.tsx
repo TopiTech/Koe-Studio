@@ -86,12 +86,15 @@ export function DatasetJobsPanel({
     setDownloadFormatsMap((prev) => ({ ...prev, [job.id]: next }));
   };
 
-  const expandedJobUpdatedAt = expandedId
-    ? jobs.find((j) => j.id === expandedId)?.updatedAt
-    : undefined;
+  const expandedJob = expandedId ? jobs.find((j) => j.id === expandedId) : undefined;
+  const expandedJobUpdatedAt = expandedJob?.updatedAt;
 
   useEffect(() => {
     if (!expandedId) return;
+    if (!expandedJob) {
+      setExpandedId(null);
+      return;
+    }
     const controller = new AbortController();
     let cancelled = false;
     setLoadingDetail(expandedId);
@@ -117,7 +120,7 @@ export function DatasetJobsPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [expandedId, expandedJobUpdatedAt]);
+  }, [expandedId, expandedJobUpdatedAt, Boolean(expandedJob)]);
 
   const runAction = async (
     jobId: string,
@@ -332,6 +335,7 @@ export function DatasetJobsPanel({
                 type="button"
                 className="btn btn-ghost btn-icon job-delete-action"
                 title="ジョブと生成音声を削除"
+                aria-label={`ジョブ「${job.preset.name}」を削除`}
                 disabled={busy}
                 onClick={() => {
                   if (!window.confirm(`ジョブ「${job.preset.name}」と保存済みWAVを削除しますか？`)) {
@@ -414,6 +418,20 @@ export function DatasetJobsPanel({
                               {FLAG_LABELS[f] || f}
                             </span>
                           ))}
+                          {u.driftWarning && (
+                            <span
+                              className="badge badge-warn"
+                              title={
+                                typeof u.driftDistance === 'number'
+                                  ? `基準声紋からのドリフト距離: ${u.driftDistance.toFixed(3)}`
+                                  : '基準声紋からの逸脱を検知しました'
+                              }
+                            >
+                              {typeof u.driftDistance === 'number'
+                                ? `ドリフト ${u.driftDistance.toFixed(2)}`
+                                : '声質ブレ'}
+                            </span>
+                          )}
                           {typeof u.durationSec === 'number' && (
                             <span className="mono">{u.durationSec.toFixed(1)}s</span>
                           )}
@@ -427,6 +445,7 @@ export function DatasetJobsPanel({
                               type="button"
                               className="btn btn-ghost btn-icon utterance-play"
                               title="試聴"
+                              aria-label={`${u.id} を試聴`}
                               onClick={() => onPlayUtterance(job.id, job.preset.name, u.id, u.text)}
                             >
                               <Play size={11} />

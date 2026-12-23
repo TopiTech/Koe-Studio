@@ -85,6 +85,17 @@ async function requestJson<T>(
   }
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertObjectField<T>(res: unknown, field: string): T {
+  if (!isObject(res) || !isObject(res[field])) {
+    throw new Error(`サーバー応答に有効な ${field} が含まれていません。`);
+  }
+  return res[field] as T;
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
     return requestJson<ApiHealthResponse>('/api/health', { signal });
@@ -124,7 +135,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(preset),
     });
-    return res.preset;
+    return assertObjectField<VoicePreset>(res, 'preset');
   },
 
   async updatePreset(id: string, patch: Partial<VoicePreset>): Promise<VoicePreset> {
@@ -135,7 +146,7 @@ export const api = {
         body: JSON.stringify(patch),
       }
     );
-    return res.preset;
+    return assertObjectField<VoicePreset>(res, 'preset');
   },
 
   async deletePreset(id: string): Promise<void> {
@@ -199,7 +210,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(req),
     });
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async getDatasetJob(id: string, signal?: AbortSignal): Promise<DatasetJobDetail> {
@@ -207,7 +218,7 @@ export const api = {
       `/api/datasets/${encodeURIComponent(id)}`,
       { signal }
     );
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async pauseDatasetJob(id: string): Promise<DatasetJobDetail> {
@@ -215,7 +226,7 @@ export const api = {
       `/api/datasets/${encodeURIComponent(id)}/pause`,
       { method: 'POST' }
     );
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async resumeDatasetJob(id: string): Promise<DatasetJobDetail> {
@@ -223,7 +234,7 @@ export const api = {
       `/api/datasets/${encodeURIComponent(id)}/resume`,
       { method: 'POST' }
     );
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async cancelDatasetJob(id: string): Promise<DatasetJobDetail> {
@@ -231,7 +242,7 @@ export const api = {
       `/api/datasets/${encodeURIComponent(id)}/cancel`,
       { method: 'POST' }
     );
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async retryDatasetJob(id: string, scope: 'failed' | 'flagged'): Promise<DatasetJobDetail> {
@@ -242,7 +253,7 @@ export const api = {
         body: JSON.stringify({ scope }),
       }
     );
-    return res.job;
+    return assertObjectField<DatasetJobDetail>(res, 'job');
   },
 
   async deleteDatasetJob(id: string): Promise<void> {

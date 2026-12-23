@@ -490,23 +490,26 @@ export function isValidCorpusPresetId(value: string): value is CorpusPresetId {
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const MAX_CORPUS_ID_LENGTH = 64;
 
-function makeUniqueId(baseId: string, usedIds: Set<string>): string {
-  if (!usedIds.has(baseId)) {
-    usedIds.add(baseId);
+function makeUniqueId(baseId: string, usedLowerIds: Set<string>): string {
+  const lower = baseId.toLowerCase();
+  if (!usedLowerIds.has(lower)) {
+    usedLowerIds.add(lower);
     return baseId;
   }
   let suffix = 2;
-  while (usedIds.has(`${baseId}_${suffix}`)) {
+  while (usedLowerIds.has(`${lower}_${suffix}`)) {
     suffix += 1;
   }
   const unique = `${baseId}_${suffix}`;
-  usedIds.add(unique);
+  usedLowerIds.add(`${lower}_${suffix}`);
   return unique;
 }
 
 export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): CorpusEntry[] {
-  const usedIds = new Set<string>(existingIds ? [...existingIds] : []);
-  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const usedLowerIds = new Set<string>(
+    existingIds ? [...existingIds].map((id) => id.toLowerCase()) : []
+  );
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const entries: CorpusEntry[] = [];
   let autoIndex = 1;
 
@@ -531,7 +534,7 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
 
     if (!text) continue;
     entries.push({
-      id: makeUniqueId(id, usedIds),
+      id: makeUniqueId(id, usedLowerIds),
       subset: 'custom',
       text,
     });

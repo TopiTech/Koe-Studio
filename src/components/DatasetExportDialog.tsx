@@ -80,6 +80,7 @@ export function DatasetExportDialog({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isMountedRef = useRef(true);
+  const backdropMouseDownRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -141,7 +142,12 @@ export function DatasetExportDialog({
     try {
       const text = await file.text();
       if (!isMountedRef.current) return;
-      setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+      const trimmedText = text.trim();
+      if (!trimmedText) {
+        setError('テキストファイルが空です。');
+        return;
+      }
+      setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${trimmedText}` : trimmedText));
       if (corpusPreset !== 'custom') {
         setAppendCustom(true);
       }
@@ -185,7 +191,13 @@ export function DatasetExportDialog({
     setError(null);
     try {
       try {
-        localStorage.setItem(STORAGE_KEY_FORMATS, JSON.stringify(selectedFormats));
+        const persisted = hasFfmpeg
+          ? selectedFormats
+          : [
+              ...selectedFormats,
+              ...loadSavedFormats().filter((f) => f === 'piper' || f === 'coeiroink'),
+            ];
+        localStorage.setItem(STORAGE_KEY_FORMATS, JSON.stringify([...new Set(persisted)]));
       } catch {
         // Ignore storage quota errors
       }
@@ -221,7 +233,15 @@ export function DatasetExportDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="dataset-dialog-title"
-      onClick={() => !submitting && onClose()}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget && !submitting) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <form
         className="modal-card"

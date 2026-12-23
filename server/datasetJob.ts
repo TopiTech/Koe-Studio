@@ -42,6 +42,7 @@ import type {
 import {
   concatWavsWithSilence,
   detectFfmpeg,
+  extractPcmFromWav,
   postProcessDatasetWav,
   resampleWavWithFfmpeg,
 } from './audio';
@@ -54,6 +55,8 @@ import { writeZipToStream, type ZipEntryInput } from './zip';
 const JOB_ID_RE = /^ds-[a-z0-9-]+$/;
 const UTTERANCE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const MAX_API_RETRIES = 5;
+const MAX_RETRY_DELAY_MS = 120_000;
+const PAUSE_RETRY_AFTER_THRESHOLD_MS = 300_000;
 const MAX_QUALITY_RETRIES = 2;
 const MAX_UTTERANCES_PER_JOB = 5000;
 const MAX_UTTERANCE_CHARS = 2000;
@@ -213,6 +216,58 @@ function isDatasetJobDetail(value: unknown): value is DatasetJobDetail {
   );
 }
 
+const VALID_UTTERANCE_STATUSES = new Set<DatasetUtterance['status']>([
+  'pending',
+  'running',
+  'done',
+  'failed',
+]);
+
+const VALID_QUALITY_FLAGS = new Set<DatasetUtterance['flags'][number]>([
+  'too_short',
+  'too_long',
+  'near_silent',
+  'clipping',
+]);
+
+function normalizeLoadedJob(job: DatasetJobDetail): boolean {
+  let dirty = false;
+  if (!Array.isArray(job.options.formats)) {
+    job.options.formats = [];
+    dirty = true;
+  }
+  const normalizedStability = sanitizeStability(job.preset.stability);
+  job.preset.stability = normalizedStability;
+  const normalizedUtterances: DatasetUtterance[] = [];
+  for (const raw of job.utterances) {
+    if (
+      !isPlainObject(raw) ||
+      typeof raw.id !== 'string' ||
+      !UTTERANCE_ID_RE.test(raw.id) ||
+      typeof raw.text !== 'string'
+    ) {
+      dirty = true;
+      continue;
+    }
+    const status = VALID_UTTERANCE_STATUSES.has(raw.status) ? raw.status : 'pending';
+    const rawFlags = Array.isArray(raw.flags) ? raw.flags : [];
+    const flags = rawFlags.filter((f): f is DatasetUtterance['flags'][number] =>
+      VALID_QUALITY_FLAGS.has(f)
+    );
+    if (status !== raw.status || !Array.isArray(raw.flags) || flags.length !== rawFlags.length) {
+      dirty = true;
+    }
+    normalizedUtterances.push({
+      ...raw,
+      status,
+      attempts: typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) ? raw.attempts : 0,
+      flags,
+    });
+  }
+  job.utterances = normalizedUtterances;
+  return dirty;
+}
+
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
@@ -347,7 +402,7 @@ export class DatasetJobManager {
         if (!isDatasetJobDetail(parsed)) continue;
         const job = parsed;
 
-        let dirty = false;
+        let dirty = normalizeLoadedJob(job);
         if (job.status === 'running' || job.status === 'queued') {
           job.status = 'paused';
           job.pauseReason =
@@ -407,9 +462,16 @@ export class DatasetJobManager {
       throw new DatasetHttpError(400, 'データセット出力は1話者プリセットのみ対応しています。');
     }
 
-    const formats = Array.isArray(req.formats)
-      ? [...new Set(req.formats.filter((f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f)))]
-      : [];
+    if (!Array.isArray(req.formats) || req.formats.length === 0) {
+      throw new DatasetHttpError(400, '出力ツールを1つ以上選択してください。');
+    }
+    const invalidFormat = req.formats.find(
+      (f) => typeof f !== 'string' || !isValidDatasetFormatId(f)
+    );
+    if (invalidFormat !== undefined) {
+      throw new DatasetHttpError(400, `不正な出力形式が指定されました: ${String(invalidFormat)}`);
+    }
+    const formats = [...new Set(req.formats.filter((f): f is DatasetFormatId => typeof f === 'string' && isValidDatasetFormatId(f)))];
     if (formats.length === 0) {
       throw new DatasetHttpError(400, '出力ツールを1つ以上選択してください。');
     }
@@ -544,9 +606,16 @@ export class DatasetJobManager {
       utterances,
     };
 
-    await fs.mkdir(this.wavDir(jobId), { recursive: true });
-    this.jobs.set(jobId, job);
-    await this.persistJob(job);
+    try {
+      await fs.mkdir(this.wavDir(jobId), { recursive: true });
+      this.jobs.set(jobId, job);
+      await this.persistJob(job);
+    } catch (err) {
+      this.jobs.delete(jobId);
+      this.persistQueues.delete(jobId);
+      await fs.rm(this.jobDir(jobId), { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
 
     this.startRunner(job);
     return cloneDetail(job);
@@ -744,6 +813,7 @@ export class DatasetJobManager {
 
       await this.persistJob(job);
     } catch (err) {
+      controller.abort();
       for (const u of job.utterances) {
         if (u.status === 'running') {
           u.status = 'pending';
@@ -846,14 +916,28 @@ export class DatasetJobManager {
         }
 
         const retryable = err instanceof GeminiApiError ? err.retryable : false;
+        if (
+          err instanceof GeminiApiError &&
+          err.status === 429 &&
+          typeof err.retryAfterMs === 'number' &&
+          err.retryAfterMs > PAUSE_RETRY_AFTER_THRESHOLD_MS
+        ) {
+          utterance.status = 'pending';
+          job.status = 'paused';
+          job.pauseReason = `Gemini API から長時間の待機（約 ${Math.ceil(err.retryAfterMs / 60000)} 分）が指示されたため一時停止しました。時間をおいて「再開」してください。`;
+          controller.abort();
+          await this.persistJob(job);
+          return;
+        }
         if (retryable && apiRetries < MAX_API_RETRIES) {
           apiRetries += 1;
-          const baseDelay =
-            err instanceof GeminiApiError && typeof err.retryAfterMs === 'number'
-              ? err.retryAfterMs
+          const rawDelay =
+            err instanceof GeminiApiError && typeof err.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs)
+              ? Math.max(0, err.retryAfterMs)
               : Math.min(60000, 2000 * 2 ** (apiRetries - 1));
+          const cappedBase = Math.min(MAX_RETRY_DELAY_MS, rawDelay);
           const jitter = Math.floor(Math.random() * 400);
-          const delayMs = baseDelay + jitter;
+          const delayMs = cappedBase + jitter;
           setCooldown(delayMs);
           try {
             await this.sleep(delayMs, controller.signal);
@@ -881,7 +965,11 @@ export class DatasetJobManager {
 
       let processed: ReturnType<typeof postProcessDatasetWav>;
       try {
-        processed = postProcessDatasetWav(result.wav.buffer, utterance.text.length);
+        processed = postProcessDatasetWav(
+          result.wav.buffer,
+          utterance.text.length,
+          result.rawMetrics ?? undefined
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         job.lastError = msg;
@@ -1127,6 +1215,12 @@ export class DatasetJobManager {
     if (!job) throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');
 
     const rawFormats = opts.formats === undefined ? job.options.formats : opts.formats;
+    const invalidFormat = rawFormats.find(
+      (f) => typeof f !== 'string' || !isValidDatasetFormatId(f)
+    );
+    if (invalidFormat !== undefined) {
+      throw new DatasetHttpError(400, `不正な出力形式が指定されました: ${String(invalidFormat)}`);
+    }
     const formats = [...new Set(rawFormats.filter((f): f is DatasetFormatId => isValidDatasetFormatId(f)))];
     if (formats.length === 0) {
       throw new DatasetHttpError(400, 'ダウンロードする出力ツールを1つ以上選択してください。');
@@ -1278,7 +1372,14 @@ export class DatasetJobManager {
         assertNotAborted();
         const masterWav = await fs.readFile(manager.wavFile(job.id, u.id));
         const resampledCache = new Map<number, Buffer>();
-        resampledCache.set(24000, masterWav);
+        try {
+          const meta = extractPcmFromWav(masterWav);
+          if (meta.audioFormat === 1 && meta.sampleRate === 24000 && meta.channels === 1 && meta.bitDepth === 16) {
+            resampledCache.set(24000, masterWav);
+          }
+        } catch {
+          // Leave cache empty so resample reports format error cleanly
+        }
 
         const getWavAtRate = async (rate: number): Promise<Buffer> => {
           assertNotAborted();

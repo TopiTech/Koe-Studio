@@ -12,11 +12,13 @@ import {
   DEFAULT_STABILITY,
   derivePresetSeed,
   fingerprintDistance,
+  isValidFingerprint,
   resolveStabilityRuntime,
   sanitizeStability,
   selectStableCandidate,
   stabilityIdentitySource,
 } from '../shared/stability';
+import { GeminiApiError } from '../server/gemini';
 import type {
   GenerateTtsRequest,
   StabilitySettings,
@@ -226,6 +228,54 @@ describe('stability configuration resolution', () => {
       controls: controlsA,
     });
     expect(multiA).toBe(multiB);
+
+    // Multi mode with < 2 speakers falls back to single voiceName, matching buildGeminiTtsPayload
+    const fallbackA = derivePresetSeed({
+      ...base,
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [{ id: 's1', label: 'A', voiceName: 'Aoede', styleNote: '' }],
+      controls: controlsA,
+    });
+    const fallbackB = derivePresetSeed({
+      ...base,
+      mode: 'multi',
+      voiceName: 'Fenrir',
+      speakers: [{ id: 's1', label: 'A', voiceName: 'Aoede', styleNote: '' }],
+      controls: controlsA,
+    });
+    expect(fallbackA).not.toBe(fallbackB);
+
+    // Empty speaker label falls back to slot id consistently with resolveSpeakerName
+    const idFallbackA = stabilityIdentitySource({
+      ...base,
+      mode: 'multi',
+      speakers: [
+        { id: 'host', label: '  ', voiceName: 'Aoede', styleNote: '' },
+        { id: 'guest', label: '', voiceName: 'Puck', styleNote: '' },
+      ],
+      controls: controlsA,
+    });
+    expect(idFallbackA).toContain('"label":"host"');
+    expect(idFallbackA).toContain('"label":"guest"');
+
+    // Gemini 2.5 multi-speaker ignores whitespace-only styleNote
+    const g25Multi = buildGeminiTtsPayload({
+      model: 'gemini-2.5-flash-preview-tts',
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: 'A', voiceName: 'Aoede', styleNote: '   ' },
+        { id: 's2', label: 'B', voiceName: 'Puck', styleNote: 'bright' },
+      ],
+      temperature: 0.5,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'A: こんにちは\nB: やあ',
+    });
+    expect(g25Multi.contents[0].parts[0].text).toContain('- A: natural delivery');
   });
 
   it('caps temperature and clamps candidate counts defensively', () => {
@@ -271,6 +321,36 @@ describe('stability configuration resolution', () => {
       useTemperature: true,
     });
     expect(explicit.seed).toBe(1234);
+
+    // Rejects arrays and invalid fingerprint structures
+    expect(sanitizeStability(['not', 'an', 'object'])).toEqual(DEFAULT_STABILITY);
+    expect(isValidFingerprint([])).toBe(false);
+    expect(
+      isValidFingerprint({
+        version: 2,
+        durationSec: 1,
+        rmsDb: -20,
+        peakDb: -1,
+        spectralCentroidHz: 1000,
+        zcr: 0.05,
+        pitchMedianHz: 200,
+        pitchIqrSemitones: 1,
+        bandEnergies: new Array<number>(12).fill(1 / 12),
+      })
+    ).toBe(false);
+    expect(
+      isValidFingerprint({
+        version: 1,
+        durationSec: 1,
+        rmsDb: -20,
+        peakDb: -1,
+        spectralCentroidHz: -10,
+        zcr: 0.05,
+        pitchMedianHz: 200,
+        pitchIqrSemitones: 1,
+        bandEnergies: new Array<number>(12).fill(1 / 12),
+      })
+    ).toBe(false);
   });
 });
 
@@ -361,6 +441,33 @@ describe('voice fingerprint', () => {
     const differentTimbre = fingerprintDistance(warmA, bright);
     expect(sameVoice).toBeLessThan(0.08);
     expect(differentTimbre).toBeGreaterThan(sameVoice * 3);
+  });
+
+  it('ignores loudness (rmsDb) in fingerprintDistance and tracks low F0 at 48kHz', () => {
+    const baseFp: VoiceFingerprint = {
+      version: 1,
+      durationSec: 1,
+      rmsDb: -12,
+      peakDb: -1,
+      spectralCentroidHz: 1200,
+      zcr: 0.05,
+      pitchMedianHz: 200,
+      pitchIqrSemitones: 1,
+      bandEnergies: [0.4, 0.3, 0.15, 0.05, 0.05, 0.05, 0, 0, 0, 0, 0, 0],
+    };
+    const quieterFp: VoiceFingerprint = { ...baseFp, rmsDb: -32, peakDb: -20 };
+    expect(fingerprintDistance(baseFp, quieterFp)).toBe(0);
+
+    // Low 100Hz tone at 48kHz requires scaled pitchWindow >= 1536 samples
+    const sr = 48000;
+    const total = Math.round(sr * 0.5);
+    const pcm = Buffer.alloc(total * 2);
+    for (let i = 0; i < total; i++) {
+      pcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 100 * i) / sr) * 10000), i * 2);
+    }
+    const fp48 = computeVoiceFingerprint(wrapPcmAsWav(pcm, sr, 1, 16).buffer);
+    expect(fp48.pitchMedianHz).toBeGreaterThan(90);
+    expect(fp48.pitchMedianHz).toBeLessThan(110);
   });
 });
 
@@ -562,6 +669,41 @@ describe('voice stabilizer service', () => {
     );
     expect(calls).toHaveLength(2);
     expect(otherModel.stability.cacheHit).toBe(false);
+  });
+
+  it('protects cache against caller mutation and prioritizes non-retryable auth/RPD errors', async () => {
+    const { generate } = buildFakeGenerate();
+    const stabilizer = createVoiceStabilizer({ generate });
+    const req = makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 1 } });
+
+    const first = await stabilizer.generateStabilized(req);
+    const originalBand0 = first.fingerprint?.bandEnergies[0];
+    if (first.fingerprint) {
+      first.fingerprint.bandEnergies[0] = 0.999;
+    }
+    const second = await stabilizer.generateStabilized(req);
+    expect(second.stability.cacheHit).toBe(true);
+    expect(second.fingerprint?.bandEnergies[0]).toBe(originalBand0);
+
+    let failCount = 0;
+    const failingStabilizer = createVoiceStabilizer({
+      generate: async () => {
+        failCount += 1;
+        if (failCount === 1) {
+          throw new GeminiApiError('transient', { status: 500, retryable: true });
+        }
+        throw new GeminiApiError('daily quota', {
+          status: 429,
+          retryable: false,
+          quotaKind: 'rpd',
+        });
+      },
+    });
+    await expect(
+      failingStabilizer.generateStabilized(
+        makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 2, temperatureCap: 0.3 } })
+      )
+    ).rejects.toMatchObject({ quotaKind: 'rpd' });
   });
 });
 

@@ -93,6 +93,7 @@ export function WaveformPlayer({
     setAudioError(null);
 
     if (!audioUrl) {
+      audioRef.current?.pause();
       setPeaks([]);
       return;
     }
@@ -116,6 +117,10 @@ export function WaveformPlayer({
         ctx = new AudioCtx();
         const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
         if (cancelled) return;
+        if (decoded.numberOfChannels === 0) {
+          setPeaks([]);
+          return;
+        }
 
         const channel = decoded.getChannelData(0);
         const barCount = 96;
@@ -155,7 +160,9 @@ export function WaveformPlayer({
     if (!audioUrl || !autoPlayKey) return;
     const el = audioRef.current;
     if (!el) return;
-    el.currentTime = 0;
+    if (el.readyState > 0) {
+      el.currentTime = 0;
+    }
     el.playbackRate = speedRef.current;
     el.play().catch(() => {
       // Browser autoplay policy may block until user interaction

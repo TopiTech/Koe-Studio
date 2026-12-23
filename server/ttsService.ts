@@ -16,8 +16,8 @@ import type {
   VoiceFingerprint,
 } from '../shared/types';
 import { masterVoiceConsistency, type VoiceConsistencyResult } from './audio';
-import { generateGeminiTts, type TtsGenerationResult } from './gemini';
-import { computeVoiceFingerprint } from './voiceFingerprint';
+import { GeminiApiError, generateGeminiTts, type TtsGenerationResult } from './gemini';
+import { computeVoiceFingerprint, emptyFingerprint } from './voiceFingerprint';
 
 export type RawTtsGenerator = (
   req: GenerateTtsRequest,
@@ -49,6 +49,24 @@ function abortError(): Error {
   const err = new Error('処理が中断されました。');
   err.name = 'AbortError';
   return err;
+}
+
+function cloneFingerprint(fp: VoiceFingerprint | null | undefined): VoiceFingerprint | null {
+  if (!fp) return null;
+  return { ...fp, bandEnergies: [...fp.bandEnergies] };
+}
+
+function pickPrioritizedError(errors: unknown[]): Error {
+  for (const err of errors) {
+    if (
+      err instanceof GeminiApiError &&
+      (err.quotaKind === 'rpd' || err.status === 401 || err.status === 403)
+    ) {
+      return err;
+    }
+  }
+  const first = errors[0];
+  return first instanceof Error ? first : new Error('音声生成に失敗しました。');
 }
 
 /**
@@ -86,11 +104,10 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     return {
       ...entry.result,
       wav: { ...entry.result.wav, buffer: cloneBuffer(entry.result.wav.buffer) },
-      fingerprint: entry.result.fingerprint
-        ? { ...entry.result.fingerprint, bandEnergies: [...entry.result.fingerprint.bandEnergies] }
-        : null,
+      fingerprint: cloneFingerprint(entry.result.fingerprint),
+      rawMetrics: entry.result.rawMetrics ? { ...entry.result.rawMetrics } : null,
       stability: {
-        ...(entry.result.stability as TakeStabilitySummary),
+        ...entry.result.stability,
         cacheHit: true,
       },
     };
@@ -104,7 +121,14 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       cacheBytes -= existing.bytes;
       cache.delete(key);
     }
-    cache.set(key, { result, bytes });
+    const stored: StabilizedTtsResult = {
+      ...result,
+      wav: { ...result.wav, buffer: cloneBuffer(result.wav.buffer) },
+      fingerprint: cloneFingerprint(result.fingerprint),
+      rawMetrics: result.rawMetrics ? { ...result.rawMetrics } : null,
+      stability: { ...result.stability },
+    };
+    cache.set(key, { result: stored, bytes });
     cacheBytes += bytes;
     while (cache.size > cacheMaxEntries || cacheBytes > cacheMaxBytes) {
       const oldestKey = cache.keys().next().value as string | undefined;
@@ -272,15 +296,8 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
         fingerprint = computeVoiceFingerprint(wavBuffer);
       } catch {
         fingerprint = {
-          version: 1,
+          ...emptyFingerprint(),
           durationSec: result.wav.durationSec,
-          rmsDb: -96,
-          peakDb: -96,
-          spectralCentroidHz: 0,
-          zcr: 0,
-          pitchMedianHz: 0,
-          pitchIqrSemitones: 0,
-          bandEnergies: new Array<number>(12).fill(0),
         };
       }
       succeeded.push({
@@ -295,9 +312,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     }
 
     if (succeeded.length === 0) {
-      const first = errors[0];
-      if (first instanceof Error) throw first;
-      throw new Error('音声生成に失敗しました。');
+      throw pickPrioritizedError(errors);
     }
 
     const anchor = runtime.driftGuard && isValidFingerprint(runtime.anchorFingerprint)
@@ -335,14 +350,12 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       compiledStyle: chosen.result.compiledStyle,
       latencyMs: Math.max(0, now() - startedAt),
       fingerprint: chosen.fingerprint,
+      rawMetrics: chosen.mastered?.rawMetrics ?? chosen.result.rawMetrics ?? null,
       stability,
     };
 
     if (cacheKey) {
-      cacheSet(cacheKey, {
-        ...finalResult,
-        wav: { ...finalResult.wav, buffer: cloneBuffer(finalResult.wav.buffer) },
-      });
+      cacheSet(cacheKey, finalResult);
     }
 
     return finalResult;

@@ -16,6 +16,44 @@ const DEFAULT_MODEL = 'gemini-3.8-flash-tts';
 const DEFAULT_VOICE = 'Kore';
 const DEFAULT_SAMPLE_TEXT = 'こんにちは。声のプリセットをテストしています。';
 const MAX_TAKES = 50;
+const PRESET_ID_UNSAFE_RE = /[/\\\x00-\x1f\x7f]/;
+
+export class StoreValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StoreValidationError';
+  }
+}
+
+function sanitizePresetId(rawId: unknown, existingIds: Set<string>): string {
+  let id: string | null = null;
+  if (typeof rawId === 'string') {
+    const trimmed = rawId.trim();
+    if (
+      trimmed.length > 0 &&
+      trimmed.length <= 80 &&
+      trimmed !== '.' &&
+      trimmed !== '..' &&
+      !trimmed.includes('..') &&
+      !PRESET_ID_UNSAFE_RE.test(trimmed)
+    ) {
+      id = trimmed;
+    }
+  }
+  if (!id || existingIds.has(id)) {
+    do {
+      id = `preset-${crypto.randomUUID().slice(0, 8)}`;
+    } while (existingIds.has(id));
+  }
+  return id;
+}
+
+function sanitizeIsoTimestamp(value: unknown, fallback: string): string {
+  if (typeof value === 'string' && value.trim() && !Number.isNaN(Date.parse(value))) {
+    return value;
+  }
+  return fallback;
+}
 
 function sanitizeTemperature(value: unknown, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -130,19 +168,67 @@ function buildPresetFromInput(
 }
 
 /** Ensures presets loaded from disk (including legacy files) expose full, valid fields. */
-function normalizeStoredPreset(preset: VoicePreset): VoicePreset {
-  const raw = preset as Partial<VoicePreset>;
+function normalizeStoredPreset(raw: Record<string, unknown>): VoicePreset {
+  const now = new Date().toISOString();
+  const id =
+    typeof raw.id === 'string' &&
+    raw.id.trim().length > 0 &&
+    raw.id.trim().length <= 80 &&
+    !PRESET_ID_UNSAFE_RE.test(raw.id.trim()) &&
+    raw.id.trim() !== '.' &&
+    raw.id.trim() !== '..' &&
+    !raw.id.trim().includes('..')
+      ? raw.id.trim()
+      : `preset-${crypto.randomUUID().slice(0, 8)}`;
+  const createdAt = sanitizeIsoTimestamp(raw.createdAt, now);
+  const updatedAt = sanitizeIsoTimestamp(raw.updatedAt, createdAt);
   return {
-    ...preset,
+    id,
+    name:
+      typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '保存済みプリセット',
+    description: typeof raw.description === 'string' ? raw.description.trim() : '',
     tags: sanitizeTags(raw.tags, []),
+    favorite: Boolean(raw.favorite),
+    model:
+      typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL,
+    mode: raw.mode === 'multi' ? 'multi' : 'single',
+    voiceName:
+      typeof raw.voiceName === 'string' && raw.voiceName.trim()
+        ? raw.voiceName.trim()
+        : DEFAULT_VOICE,
     speakers: sanitizeSpeakers(raw.speakers, DEFAULT_SPEAKERS),
     temperature: sanitizeTemperature(raw.temperature, 0.7),
     useTemperature: raw.useTemperature !== false,
     controls: sanitizeControls(raw.controls, DEFAULT_CONTROLS),
     useManualStyleOverride: Boolean(raw.useManualStyleOverride),
     manualStyleOverride: typeof raw.manualStyleOverride === 'string' ? raw.manualStyleOverride : '',
+    sampleText: typeof raw.sampleText === 'string' ? raw.sampleText : DEFAULT_SAMPLE_TEXT,
     stability: sanitizeStability(raw.stability),
+    createdAt,
+    updatedAt,
   };
+}
+
+function isTakeRecord(item: unknown): item is TakeRecord {
+  if (!isPlainObject(item)) return false;
+  return (
+    typeof item.id === 'string' &&
+    typeof item.createdAt === 'string' &&
+    typeof item.presetName === 'string' &&
+    typeof item.model === 'string' &&
+    (item.mode === 'single' || item.mode === 'multi') &&
+    typeof item.voiceSummary === 'string' &&
+    (item.temperature === null || (typeof item.temperature === 'number' && Number.isFinite(item.temperature))) &&
+    typeof item.script === 'string' &&
+    typeof item.compiledStyle === 'string' &&
+    typeof item.audioUrl === 'string' &&
+    typeof item.byteLength === 'number' &&
+    Number.isFinite(item.byteLength) &&
+    typeof item.durationSec === 'number' &&
+    Number.isFinite(item.durationSec) &&
+    typeof item.latencyMs === 'number' &&
+    Number.isFinite(item.latencyMs)
+  );
 }
 
 export class LocalStore {
@@ -209,7 +295,7 @@ export class LocalStore {
     const raw = await fs.readFile(this.presetsPath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed)
-      ? (parsed as VoicePreset[]).map((p) => normalizeStoredPreset(p))
+      ? parsed.filter(isPlainObject).map((p) => normalizeStoredPreset(p))
       : [];
   }
 
@@ -217,7 +303,7 @@ export class LocalStore {
     await this.ensureInitialized();
     const raw = await fs.readFile(this.historyPath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as TakeRecord[]) : [];
+    return Array.isArray(parsed) ? parsed.filter(isTakeRecord) : [];
   }
 
   async listPresets(): Promise<VoicePreset[]> {
@@ -226,20 +312,13 @@ export class LocalStore {
 
   async createPreset(input: unknown): Promise<VoicePreset> {
     if (!isPlainObject(input)) {
-      throw new Error('プリセットデータはオブジェクトである必要があります。');
+      throw new StoreValidationError('プリセットデータはオブジェクトである必要があります。');
     }
     return this.runWithPresetsLock(async () => {
       const presets = await this.readPresetsUnlocked();
       const existingIds = new Set(presets.map((p) => p.id));
       const now = new Date().toISOString();
-
-      let id =
-        typeof input.id === 'string' && input.id.trim()
-          ? input.id.trim()
-          : `preset-${crypto.randomUUID().slice(0, 8)}`;
-      if (existingIds.has(id)) {
-        id = `preset-${crypto.randomUUID().slice(0, 8)}`;
-      }
+      const id = sanitizePresetId(input.id, existingIds);
 
       const preset = buildPresetFromInput(input, id, '新しい声プリセット', now, now);
       presets.unshift(preset);
@@ -250,7 +329,7 @@ export class LocalStore {
 
   async updatePreset(id: string, patch: unknown): Promise<VoicePreset | null> {
     if (!isPlainObject(patch)) {
-      throw new Error('更新データはオブジェクトである必要があります。');
+      throw new StoreValidationError('更新データはオブジェクトである必要があります。');
     }
     return this.runWithPresetsLock(async () => {
       const presets = await this.readPresetsUnlocked();
@@ -339,19 +418,12 @@ export class LocalStore {
       const imported: VoicePreset[] = [];
       for (const item of incoming) {
         if (!isPlainObject(item)) {
-          throw new Error('インポート配列の要素はオブジェクトである必要があります。');
+          throw new StoreValidationError('インポート配列の要素はオブジェクトである必要があります。');
         }
-        let id =
-          typeof item.id === 'string' && item.id.trim()
-            ? item.id.trim()
-            : `preset-${crypto.randomUUID().slice(0, 8)}`;
-        if (existingIds.has(id)) {
-          id = `preset-${crypto.randomUUID().slice(0, 8)}`;
-        }
+        const id = sanitizePresetId(item.id, existingIds);
         existingIds.add(id);
 
-        const createdAt =
-          typeof item.createdAt === 'string' && item.createdAt.trim() ? item.createdAt : now;
+        const createdAt = sanitizeIsoTimestamp(item.createdAt, now);
         imported.push(
           buildPresetFromInput(item, id, 'インポート済みプリセット', createdAt, now)
         );

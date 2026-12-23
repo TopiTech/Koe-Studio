@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -110,6 +111,11 @@ describe('ITA corpus & custom corpus parsing', () => {
     expect(isValidCorpusPresetId('ita-all-424')).toBe(true);
     expect(isValidCorpusPresetId('custom')).toBe(true);
     expect(isValidCorpusPresetId('invalid-corpus')).toBe(false);
+
+    // Case-insensitive collisions (Windows FS) and standalone CR line endings
+    const crAndCase = parseCustomCorpusLines('A01:最初\ra01:小文字衝突\rB01:三行目');
+    expect(crAndCase.map((e) => e.id)).toEqual(['A01', 'a01_2', 'B01']);
+    expect(crAndCase.map((e) => e.text)).toEqual(['最初', '小文字衝突', '三行目']);
   });
 });
 
@@ -138,6 +144,7 @@ describe('datasetFormats', () => {
     expect(sanitizeSpeakerSlug('nul', 'Kore')).toBe('spk_nul');
     expect(sanitizeSpeakerSlug('COM1', 'Kore')).toBe('spk_COM1');
     expect(sanitizeListText('a|b\nc\td')).toBe('a｜b c d');
+    expect(sanitizeListText('a\x00b\u2028c\u2029d\u0085e')).toBe('ab c d e');
   });
 
   it('builds valid list strings for all text-based formats', () => {
@@ -233,6 +240,31 @@ describe('datasetFormats', () => {
     expect(readme).toContain('RVC');
     expect(readme).toContain('mmorise/ita-corpus');
     expect(readme).toContain('競合するモデル');
+
+    // README reports effective temperature when stability cap applies
+    const cappedReadme = buildDatasetReadme(
+      {
+        ...fakeJob,
+        preset: {
+          ...fakeJob.preset,
+          temperature: 0.9,
+          stability: {
+            enabled: true,
+            seed: null,
+            candidates: 1,
+            temperatureCap: 0.3,
+            loudnessNormalize: true,
+            driftGuard: true,
+            maxDrift: 0.35,
+            anchorFingerprint: null,
+          },
+        },
+        options: { ...fakeJob.options, formats: ['sbv2'] },
+      },
+      ['sbv2'],
+      'test_spk'
+    );
+    expect(cappedReadme).toContain('Temperature:   0.30');
   });
 });
 
@@ -334,6 +366,39 @@ describe('audio post-processing, concat, and ffmpeg resampling', () => {
     await expect(resampleWavWithFfmpeg(baseWav, 24000, ac.signal)).rejects.toMatchObject({
       name: 'AbortError',
     });
+
+    // Handles data chunk before fmt chunk accurately
+    const dataChunkBody = Buffer.alloc(16000 * 2, 0);
+    const dataChunk = Buffer.alloc(8 + dataChunkBody.length);
+    dataChunk.write('data', 0, 'ascii');
+    dataChunk.writeUInt32LE(dataChunkBody.length, 4);
+    const fmtChunk = Buffer.alloc(24);
+    fmtChunk.write('fmt ', 0, 'ascii');
+    fmtChunk.writeUInt32LE(16, 4);
+    fmtChunk.writeUInt16LE(1, 8);
+    fmtChunk.writeUInt16LE(1, 10);
+    fmtChunk.writeUInt32LE(16000, 12);
+    fmtChunk.writeUInt32LE(32000, 16);
+    fmtChunk.writeUInt16LE(2, 20);
+    fmtChunk.writeUInt16LE(16, 22);
+    const dataFirst = Buffer.concat([Buffer.alloc(12), dataChunk, fmtChunk]);
+    dataFirst.write('RIFF', 0, 'ascii');
+    dataFirst.writeUInt32LE(dataFirst.length - 8, 4);
+    dataFirst.write('WAVE', 8, 'ascii');
+    const parsedDataFirst = extractPcmFromWav(dataFirst);
+    expect(parsedDataFirst.sampleRate).toBe(16000);
+    expect(parsedDataFirst.audioFormat).toBe(1);
+    expect(parsedDataFirst.pcm.length).toBe(dataChunkBody.length);
+    expect(normalizeGeminiAudioToWav(dataFirst, 'audio/wav').durationSec).toBe(1);
+
+    // Non-PCM WAV (audioFormat = 3 IEEE float) is not mangled by postProcessDatasetWav
+    const floatFmt = Buffer.from(fmtChunk);
+    floatFmt.writeUInt16LE(3, 8);
+    const floatWav = Buffer.concat([Buffer.alloc(12), floatFmt, dataChunk]);
+    floatWav.write('RIFF', 0, 'ascii');
+    floatWav.writeUInt32LE(floatWav.length - 8, 4);
+    floatWav.write('WAVE', 8, 'ascii');
+    expect(postProcessDatasetWav(floatWav, 5).flags).toEqual([]);
   });
 });
 
@@ -418,6 +483,16 @@ describe('zip writer', () => {
     await expect(
       createZipBuffer([{ name: 'bad\x00name.txt', data: Buffer.from('x') }])
     ).rejects.toThrow();
+    await expect(
+      createZipBuffer([
+        { name: 'wavs/A01.wav', data: Buffer.from('a') },
+        { name: 'wavs/a01.wav', data: Buffer.from('b') },
+      ])
+    ).rejects.toThrow('Duplicate ZIP entry name');
+    const invalidDateZip = await createZipBuffer([
+      { name: 'safe.txt', data: Buffer.from('ok'), mtime: new Date('invalid') },
+    ]);
+    expect(invalidDateZip.length).toBeGreaterThan(22);
 
     const { Writable } = await import('node:stream');
     const { writeZipToStream } = await import('../server/zip');
@@ -816,6 +891,90 @@ describe('DatasetJobManager', () => {
     expect(finished?.anchorFingerprint).not.toBeNull();
     expect(finished?.anchorFingerprint?.rmsDb).toBeGreaterThan(-30);
   });
+
+  it('preserves clipping detection when stability mastering is enabled and pauses on huge Retry-After', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-clip-retry-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({
+      name: 'Clipped Stability',
+      mode: 'single',
+      voiceName: 'Kore',
+      stability: {
+        enabled: true,
+        seed: 55,
+        candidates: 1,
+        temperatureCap: 0.3,
+        loudnessNormalize: true,
+        driftGuard: true,
+        maxDrift: 0.35,
+        anchorFingerprint: null,
+      },
+    });
+
+    const stabilizer = createVoiceStabilizer({
+      generate: async () => ({
+        wav: {
+          buffer: makeSineWav({ durationSec: 1.0, amplitude: 40000, freqHz: 240 }),
+          durationSec: 1.0,
+          sampleRate: 24000,
+          channels: 1,
+          bitDepth: 16,
+        },
+        compiledStyle: 'natural',
+        latencyMs: 10,
+      }),
+    });
+
+    const clipManager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: (req, opts) => stabilizer.generateStabilized(req, opts),
+    });
+
+    const clipJob = await clipManager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '音割れ検知のテスト文です。',
+      minIntervalMs: 0,
+      stabilityCandidates: 1,
+    });
+    const clipDone = await clipManager.waitForJob(clipJob.id);
+    expect(clipDone?.utterances[0].flags).toContain('clipping');
+    expect(clipDone?.utterances[0].clippingRatio).toBeGreaterThan(0.005);
+
+    // Reject invalid formats in createJob
+    const invalidFormatReq: Record<string, unknown> = {
+      presetId: preset.id,
+      formats: ['sbv2', 'unknown-fmt'],
+      corpusPreset: 'custom',
+      customText: 'テスト',
+    };
+    await expect(clipManager.createJob(invalidFormatReq)).rejects.toThrow('不正な出力形式');
+
+    // Huge Retry-After pauses job cleanly instead of hanging/overflowing setTimeout
+    const pauseManager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async () => {
+        throw new GeminiApiError('Retry much later', {
+          status: 429,
+          retryable: true,
+          quotaKind: 'rpm',
+          retryAfterMs: 3_600_000,
+        });
+      },
+    });
+    const pauseJob = await pauseManager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '長時間待機テスト',
+      minIntervalMs: 0,
+    });
+    const pausedResult = await pauseManager.waitForJob(pauseJob.id);
+    expect(pausedResult?.status).toBe('paused');
+    expect(pausedResult?.pauseReason).toContain('長時間の待機');
+  });
 });
 
 describe('API integration (/api/datasets)', () => {
@@ -1020,7 +1179,77 @@ describe('API integration (/api/datasets)', () => {
         body: JSON.stringify({ scope: 'failed' }),
       });
       expect(retryCancelledRes.status).toBe(400);
+
+      // Dataset utterance WAV disables stale browser caching
+      const wavRes = await fetch(`${baseUrl}/api/datasets/${job.id}/wav/CUSTOM_001`);
+      expect(wavRes.status).toBe(200);
+      expect(wavRes.headers.get('cache-control')).toBe('no-store');
+
+      // Repeated formats array and invalid rates return 400
+      const arrayFmtRes = await fetch(`${baseUrl}/api/datasets/${job.id}/download?formats=sbv2&formats=piper`);
+      expect(arrayFmtRes.status).toBe(400);
+      const badRateRes = await fetch(`${baseUrl}/api/datasets/${job.id}/download?sbv2Rate=12345`);
+      expect(badRateRes.status).toBe(400);
+
+      // importPresets rejects non-boolean replace ("false" must not wipe presets)
+      const badReplaceRes = await fetch(`${baseUrl}/api/presets/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ presets: [], replace: 'false' }),
+      });
+      expect(badReplaceRes.status).toBe(400);
+
+      // Duplicate speaker labels rejected in multi mode
+      const dupSpeakerRes = await fetch(`${baseUrl}/api/tts/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'multi',
+          voiceName: 'Kore',
+          speakers: [
+            { id: 's1', label: '話者', voiceName: 'Kore', styleNote: '' },
+            { id: 's2', label: '話者', voiceName: 'Puck', styleNote: '' },
+          ],
+          controls: { pace: 0 },
+          script: '話者: テスト',
+        }),
+      });
+      expect(dupSpeakerRes.status).toBe(400);
+
+      // Cross-origin state-changing request is blocked with 403; loopback Origin is allowed
+      const evilOriginRes = await fetch(`${baseUrl}/api/datasets/${job.id}/cancel`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(evilOriginRes.status).toBe(403);
+      const localOriginRes = await fetch(`${baseUrl}/api/datasets/${job.id}/cancel`, {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:5173' },
+      });
+      expect(localOriginRes.status).toBe(200);
+
+      // Non-loopback Host header is rejected with 403 (DNS rebinding guard)
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/health',
+            method: 'GET',
+            headers: { Host: 'attacker.example' },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(badHostStatus).toBe(403);
     } finally {
+      await app.locals.datasetManager.shutdown();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

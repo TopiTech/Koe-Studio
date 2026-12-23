@@ -164,7 +164,8 @@ export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): Pa
 }
 
 export function isGemini38Family(model: string): boolean {
-  return model.includes('gemini-3.8') || model.includes('gemini-3.1');
+  const lower = model.toLowerCase();
+  return lower.includes('gemini-3.8') || lower.includes('gemini-3.1');
 }
 
 export function isCustomVoiceId(voiceName: string): boolean {
@@ -272,7 +273,7 @@ export function buildGeminiTtsPayload(params: {
       const styleBySpeaker = new Map(
         activeSpeakers.map((s, i) => [
           speakerNames[i].toLowerCase(),
-          typeof s.styleNote === 'string' ? s.styleNote.trim() : '',
+          canonicalizeText(s.styleNote),
         ])
       );
       contents = [
@@ -292,7 +293,7 @@ export function buildGeminiTtsPayload(params: {
       ];
     } else {
       const speakerNotes = activeSpeakers
-        .map((s, i) => `- ${speakerNames[i]}: ${s.styleNote || 'natural delivery'}`)
+        .map((s, i) => `- ${speakerNames[i]}: ${canonicalizeText(s.styleNote) || 'natural delivery'}`)
         .join('\n');
       const dialogueBody = parsedLines.map((l) => `${l.speaker}: ${l.text}`).join('\n');
       const prompt = [

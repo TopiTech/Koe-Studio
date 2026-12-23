@@ -1,3 +1,4 @@
+import { resolveStabilityRuntime } from './stability';
 import type {
   DatasetFormatId,
   DatasetJobDetail,
@@ -90,7 +91,8 @@ export function sanitizeSpeakerSlug(input: string, fallback = 'speaker'): string
 
 export function sanitizeListText(text: string): string {
   return text
-    .replace(/\r\n|\r|\n|\t/g, ' ')
+    .replace(/\r\n|\r|\n|\t|\u0085|\u2028|\u2029/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
     .replace(/\|/g, '｜')
     .trim();
 }
@@ -193,13 +195,17 @@ export function buildDatasetManifest(
   );
   const flaggedCount = includedUtterances.filter((u) => u.flags.length > 0).length;
 
+  const safeSpeakerSlug = sanitizeSpeakerSlug(
+    exportOptions?.speakerSlug ?? job.options.speakerSlug,
+    job.options.speakerSlug
+  );
   const manifest = {
     schemaVersion: 1,
     generatedBy: 'Koe Studio',
     exportedAt: new Date().toISOString(),
     jobId: job.id,
     jobStatus: job.status,
-    speakerSlug: exportOptions?.speakerSlug ?? job.options.speakerSlug,
+    speakerSlug: safeSpeakerSlug,
     selectedFormats,
     sampleRates: {
       master: 24000,
@@ -243,18 +249,44 @@ export function buildDatasetReadme(
   speakerSlug: string,
   sampleRates?: { sbv2SampleRate: number; rvcSampleRate: number }
 ): string {
+  const safeSlug = sanitizeSpeakerSlug(speakerSlug, job.options.speakerSlug);
   const sbv2Rate = sampleRates?.sbv2SampleRate ?? job.options.sbv2SampleRate;
   const rvcRate = sampleRates?.rvcSampleRate ?? job.options.rvcSampleRate;
+  const tempOverride = job.options.temperatureOverride;
+  const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
+  const baseStability = job.preset.stability;
+  const effectiveStability = baseStability
+    ? {
+        ...baseStability,
+        temperatureCap: hasTempOverride
+          ? Math.max(baseStability.temperatureCap, Math.max(0, Math.min(2, tempOverride)))
+          : baseStability.temperatureCap,
+      }
+    : null;
+  const runtime = resolveStabilityRuntime({
+    stability: effectiveStability,
+    model: job.preset.model,
+    mode: job.preset.mode,
+    voiceName: job.preset.voiceName,
+    speakers: [],
+    controls: job.preset.controls,
+    useManualStyleOverride: job.preset.useManualStyleOverride,
+    manualStyleOverride: job.preset.manualStyleOverride,
+    temperature: hasTempOverride ? tempOverride : job.preset.temperature,
+    useTemperature: hasTempOverride ? true : job.preset.useTemperature,
+  });
+  const temperatureLabel =
+    runtime.temperature === null ? 'default' : runtime.temperature.toFixed(2);
   const lines: string[] = [
     '============================================================',
     'Koe Studio - Voice Dataset Export',
     '============================================================',
     `Job ID:        ${job.id}`,
     `Preset Name:   ${job.preset.name}`,
-    `Speaker Slug:  ${speakerSlug}`,
+    `Speaker Slug:  ${safeSlug}`,
     `Model:         ${job.preset.model}`,
     `Voice:         ${job.preset.voiceName}`,
-    `Temperature:   ${job.options.temperatureOverride ?? (job.preset.useTemperature ? job.preset.temperature : 'default')}`,
+    `Temperature:   ${temperatureLabel}`,
     `Corpus:        ${job.options.corpusPreset}`,
     `Formats:       ${selectedFormats.join(', ')}`,
     `Exported At:   ${new Date().toISOString()}`,
@@ -270,8 +302,8 @@ export function buildDatasetReadme(
   if (selectedFormats.includes('sbv2')) {
     lines.push(
       `[Style-Bert-VITS2] (${sbv2Rate}Hz / mono / 16bit)`,
-      `  1. style-bert-vits2/Data/${speakerSlug}/ を Style-Bert-VITS2 の Data/ 配下へコピー`,
-      `  2. esd.list 内の形式は "raw/<id>.wav|${speakerSlug}|JP|<text>" (UTF-8, LF)`,
+      `  1. style-bert-vits2/Data/${safeSlug}/ を Style-Bert-VITS2 の Data/ 配下へコピー`,
+      `  2. esd.list 内の形式は "raw/<id>.wav|${safeSlug}|JP|<text>" (UTF-8, LF)`,
       '  3. WebUI または preprocess_text.py から前処理を開始してください。',
       ''
     );
@@ -305,7 +337,7 @@ export function buildDatasetReadme(
   if (selectedFormats.includes('rvc')) {
     lines.push(
       `[RVC] (${rvcRate}Hz / mono / 16bit)`,
-      `  1. rvc/clips/ に個別発話 WAV、rvc/${speakerSlug}_full.wav に 0.3秒無音挟みの結合 WAV を収録しています。`,
+      `  1. rvc/clips/ に個別発話 WAV、rvc/${safeSlug}_full.wav に 0.3秒無音挟みの結合 WAV を収録しています。`,
       '  2. RVC 学習ではテキスト書き起こしは不要です。',
       ''
     );
