@@ -325,3 +325,27 @@ export function estimateDatasetGeneration(params: {
     estimatedSizeMb,
   };
 }
+
+export interface DiscardGuardInput {
+  isDirty: boolean;
+  activePresetId: string | null;
+  targetPresetId?: string | null;
+}
+
+/**
+ * Pure decision for whether navigating away from the current draft should
+ * ask for discard confirmation. A brand-new, unsaved draft has activePresetId
+ * null; an edited new draft loses everything when it is replaced, so protection
+ * must be driven by dirty state rather than by "has a saved id".
+ */
+export function shouldConfirmDiscard(params: DiscardGuardInput): boolean {
+  const { isDirty, activePresetId, targetPresetId } = params;
+  if (!isDirty) return false;
+  // Re-selecting the active saved preset merely reloads that same entity, so
+  // nothing is discarded. This only applies to saved ids: new -> new keeps
+  // activePresetId null while replacing an unsaved draft and must still confirm.
+  if (activePresetId !== null && targetPresetId === activePresetId) {
+    return false;
+  }
+  return true;
+}

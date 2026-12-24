@@ -32,6 +32,7 @@ import {
   buildCoeiroinkTranscripts,
   buildDatasetManifest,
   buildDatasetReadme,
+  buildGptSovitsRewriteScript,
   buildGptSovitsTrainList,
   buildLjspeech3MetadataCsv,
   buildPiperMetadataCsv,
@@ -1051,6 +1052,11 @@ describe('DatasetJobManager', () => {
 
     // 2. Active ZIP stream blocks deleteJob with 409 and releases lock after stream completes
     const prepared = await manager.prepareDatasetZip(job.id, { formats: ['sbv2'] });
+
+    // Slot is reserved while holding the prepare lock: delete is blocked even
+    // before streamDatasetZip starts (the TOCTOU window this guard closes).
+    await expect(manager.deleteJob(job.id)).rejects.toMatchObject({ status: 409 });
+
     const { Writable } = await import('node:stream');
     const gate: { release: (() => void) | null } = { release: null };
     let enteredWriteResolve: (() => void) | null = null;
@@ -1383,6 +1389,23 @@ describe('API integration (/api/datasets)', () => {
       });
       expect(dupSpeakerRes.status).toBe(400);
 
+      // Multi-speaker mode requires at least two valid speakers
+      const fewSpeakersRes = await fetch(`${baseUrl}/api/tts/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'multi',
+          voiceName: 'Kore',
+          speakers: [{ id: 's1', label: '話者A', voiceName: 'Kore', styleNote: '' }],
+          controls: { pace: 0 },
+          script: '話者A: テスト',
+        }),
+      });
+      expect(fewSpeakersRes.status).toBe(400);
+      const fewSpeakersText = await fewSpeakersRes.text();
+      expect(fewSpeakersText).toContain('2話者');
+
       // Cross-origin state-changing request is blocked with 403; loopback Origin is allowed
       const evilOriginRes = await fetch(`${baseUrl}/api/datasets/${job.id}/cancel`, {
         method: 'POST',
@@ -1418,5 +1441,17 @@ describe('API integration (/api/datasets)', () => {
       await app.locals.datasetManager.shutdown();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe('GPT-SoVITS rewrite_paths.py generation', () => {
+  it('uses the portable open() newline form instead of Path.write_text newline=', () => {
+    const script = buildGptSovitsRewriteScript('my_voice');
+    expect(script).toContain('with open(dst, "w"');
+    expect(script).toContain('encoding="utf-8"');
+    expect(script).toContain('newline=');
+    expect(script).not.toContain('write_text');
+    expect(script).toContain('train.list');
+    expect(script).toContain('train_abs.list');
   });
 });

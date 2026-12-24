@@ -66,6 +66,7 @@ import {
   INTIMACY_LABELS,
   PACE_LABELS,
   sanitizeDownloadFilename,
+  shouldConfirmDiscard,
   TONE_LABELS,
 } from './utils/studioHelpers';
 
@@ -127,6 +128,8 @@ function toDraft(preset: VoicePreset): Omit<VoicePreset, 'id' | 'createdAt' | 'u
   };
 }
 
+const INITIAL_NEW_DRAFT_JSON = JSON.stringify(createBlankDraft(DEFAULT_TTS_MODELS[0].id));
+
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
@@ -142,6 +145,7 @@ export function App() {
 
   const [models, setModels] = useState<TtsModelOption[]>(DEFAULT_TTS_MODELS);
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
+  const [healthFailed, setHealthFailed] = useState(false);
   const [hasFfmpeg, setHasFfmpeg] = useState(false);
   const [customVoices, setCustomVoices] = useState<CustomVoiceInfo[]>([]);
   const [designingVoice, setDesigningVoice] = useState(false);
@@ -193,6 +197,8 @@ export function App() {
   const datasetFetchSeqRef = useRef(0);
   const activePresetIdRef = useRef<string | null>(activePresetId);
   activePresetIdRef.current = activePresetId;
+  const newDraftBaselineJsonRef = useRef(INITIAL_NEW_DRAFT_JSON);
+  const draftSessionRef = useRef(0);
   const presetsRef = useRef(presets);
   presetsRef.current = presets;
   const takesRef = useRef(takes);
@@ -295,12 +301,14 @@ export function App() {
 
       if (healthRes.status === 'fulfilled') {
         const health = healthRes.value;
+        setHealthFailed(false);
         setHasApiKey(health.hasApiKey);
         setHasFfmpeg(Boolean(health.hasFfmpeg));
         if (health.models.length > 0) {
           setModels(health.models);
         }
       } else {
+        setHealthFailed(true);
         errors.push(
           healthRes.reason instanceof Error
             ? `接続確認: ${healthRes.reason.message}`
@@ -446,19 +454,25 @@ export function App() {
   );
 
   const isDirty = useMemo(() => {
-    if (!activePreset) return true;
+    if (!activePreset) {
+      // New unsaved preset: compare against the pristine blank session so an
+      // untouched draft is not dirty, while real edits (including tags) are.
+      if (tagsInput.trim() !== '') return true;
+      return JSON.stringify(draft) !== newDraftBaselineJsonRef.current;
+    }
     return JSON.stringify(toDraft(activePreset)) !== JSON.stringify(draft);
-  }, [activePreset, draft]);
+  }, [activePreset, draft, tagsInput]);
 
-  // Warn before unloading the page when a saved preset has unsaved edits
+  // Warn before unloading the page whenever the current draft has unsaved
+  // edits, including a brand-new preset that has no saved id yet.
   useEffect(() => {
-    if (!activePreset || !isDirty) return;
+    if (!isDirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [activePreset, isDirty]);
+  }, [isDirty]);
 
   const activeProLabels = useMemo(
     () =>
@@ -628,7 +642,7 @@ export function App() {
   };
 
   const confirmDiscardIfDirty = (targetPresetId?: string | null): boolean => {
-    if (activePreset && isDirty && targetPresetId !== activePreset.id) {
+    if (shouldConfirmDiscard({ isDirty, activePresetId, targetPresetId })) {
       return window.confirm('未保存の変更があります。破棄して切り替えますか？');
     }
     return true;
@@ -636,6 +650,7 @@ export function App() {
 
   const selectPreset = (preset: VoicePreset, skipConfirm = false) => {
     if (!skipConfirm && !confirmDiscardIfDirty(preset.id)) return;
+    draftSessionRef.current += 1;
     setActivePresetId(preset.id);
     setDraft(toDraft(preset));
     setTagsInput(preset.tags.join(', '));
@@ -646,6 +661,8 @@ export function App() {
   const handleCreateNew = () => {
     if (!confirmDiscardIfDirty(null)) return;
     const blank = createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id);
+    newDraftBaselineJsonRef.current = JSON.stringify(blank);
+    draftSessionRef.current += 1;
     setActivePresetId(null);
     setDraft(blank);
     setTagsInput('');
@@ -664,6 +681,7 @@ export function App() {
     setSaving(true);
     setErrorMsg(null);
     const targetPresetId = activePresetId;
+    const sessionAtSaveStart = draftSessionRef.current;
     const preSaveDraftJson = JSON.stringify(draft);
     const preSaveTagsInput = tagsInput;
     try {
@@ -683,7 +701,10 @@ export function App() {
       } else {
         const created = await api.createPreset(payload);
         setPresets((prev) => [created, ...prev]);
-        if (activePresetIdRef.current === null) {
+        if (
+          activePresetIdRef.current === null &&
+          draftSessionRef.current === sessionAtSaveStart
+        ) {
           setActivePresetId(created.id);
           if (
             JSON.stringify(draftRef.current) === preSaveDraftJson &&
@@ -752,8 +773,11 @@ export function App() {
           setTagsInput(next[0].tags.join(', '));
           setErrorMsg(null);
         } else {
+          const blank = createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id);
+          newDraftBaselineJsonRef.current = JSON.stringify(blank);
+          draftSessionRef.current += 1;
           setActivePresetId(null);
-          setDraft(createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id));
+          setDraft(blank);
           setTagsInput('');
           setErrorMsg(null);
         }
@@ -1378,18 +1402,26 @@ export function App() {
           )}
 
           <span
-            className={`status-pill ${hasApiKey === null ? '' : hasApiKey ? 'ok' : 'err'}`}
+            className={`status-pill ${healthFailed ? 'err' : hasApiKey === null ? '' : hasApiKey ? 'ok' : 'err'}`}
             title={
-              hasApiKey === null
-                ? 'APIキー接続確認中'
-                : hasApiKey
-                  ? 'APIキー接続済'
-                  : 'APIキー未設定'
+              healthFailed
+                ? 'サーバーに接続できません。APIサーバーの起動を確認し、再読み込みしてください。'
+                : hasApiKey === null
+                  ? 'APIキー接続確認中'
+                  : hasApiKey
+                    ? 'APIキー接続済'
+                    : 'APIキー未設定'
             }
           >
             <span className="status-dot" />
             <span className="status-text">
-              {hasApiKey === null ? '確認中' : hasApiKey ? '接続済' : '未設定'}
+              {healthFailed
+                ? '接続失敗'
+                : hasApiKey === null
+                  ? '確認中'
+                  : hasApiKey
+                    ? '接続済'
+                    : '未設定'}
             </span>
           </span>
 

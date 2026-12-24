@@ -305,6 +305,7 @@ export async function generateGeminiTts(
 
   type GenerateJson = {
     error?: { code?: number; message?: string; status?: string };
+    promptFeedback?: { blockReason?: string; blockReasonMessage?: string };
     candidates?: Array<{
       finishReason?: string;
       content?: {
@@ -406,6 +407,19 @@ export async function generateGeminiTts(
   const audioPart = parts.find((p) => typeof p.inlineData?.data === 'string' && p.inlineData.data.length > 0);
   if (!audioPart?.inlineData?.data) {
     const finishReason = json.candidates?.[0]?.finishReason;
+    const rawBlockReason = json.promptFeedback?.blockReason;
+    const blockReason =
+      rawBlockReason && rawBlockReason !== 'BLOCK_REASON_UNSPECIFIED' ? rawBlockReason : undefined;
+    const blockedByFinish =
+      typeof finishReason === 'string' &&
+      /SAFETY|PROHIBITED|RECITATION|BLOCKLIST/i.test(finishReason);
+    if (blockReason || blockedByFinish) {
+      const reason = blockReason ?? finishReason;
+      throw new GeminiApiError(
+        `生成が安全フィルタによりブロックされました（${reason}）。テキストや演出指示を調整して再試行してください。`,
+        { status: 400, retryable: false, apiStatus: reason }
+      );
+    }
     throw new GeminiApiError(
       `音声データが返却されませんでした${finishReason ? ` (finishReason: ${finishReason})` : ''}。プロンプトやテキストを見直してください。`,
       { status: 502, retryable: true }

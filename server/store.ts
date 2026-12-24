@@ -3,7 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createStarterPresets, DEFAULT_CONTROLS } from '../shared/catalog';
 import { clampSlider } from '../shared/promptCompiler';
-import { cloneStability, isValidFingerprint, sanitizeStability } from '../shared/stability';
+import {
+  canonicalEmotionIds,
+  cloneStability,
+  isValidFingerprint,
+  sanitizeStability,
+} from '../shared/stability';
 import type {
   CustomTuningProfile,
   SpeakerSlot,
@@ -14,6 +19,7 @@ import type {
 } from '../shared/types';
 import {
   cleanupOrphanedTempFiles,
+  getErrnoCode,
   isPlainObject,
   quarantineCorruptFile,
   writeFileAtomic,
@@ -115,7 +121,7 @@ function sanitizeControls(value: unknown, base: VoiceControls): VoiceControls {
     return { ...base, emotions: [...base.emotions] };
   }
   const emotions = Array.isArray(value.emotions)
-    ? value.emotions.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+    ? canonicalEmotionIds(value.emotions)
     : [...base.emotions];
 
   return {
@@ -443,7 +449,17 @@ export class LocalStore {
 
   private async readPresetsUnlocked(): Promise<VoicePreset[]> {
     await this.ensureInitialized();
-    const raw = await fs.readFile(this.presetsPath, 'utf8');
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.presetsPath, 'utf8');
+    } catch (err) {
+      if (getErrnoCode(err) !== 'ENOENT') throw err;
+      // The file can disappear after boot (external cleanup/AV, or a failed
+      // corruption-recovery rename). Re-seed instead of failing until restart.
+      const starters = createStarterPresets();
+      await writeJsonAtomic(this.presetsPath, starters);
+      return starters;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -464,7 +480,15 @@ export class LocalStore {
 
   private async readTakesUnlocked(): Promise<TakeRecord[]> {
     await this.ensureInitialized();
-    const raw = await fs.readFile(this.historyPath, 'utf8');
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.historyPath, 'utf8');
+    } catch (err) {
+      if (getErrnoCode(err) !== 'ENOENT') throw err;
+      // Same runtime-disappearance self-heal as presets: recreate an empty history.
+      await writeJsonAtomic(this.historyPath, []);
+      return [];
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);

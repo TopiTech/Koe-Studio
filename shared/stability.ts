@@ -41,9 +41,11 @@ export function canonicalizeText(value: unknown): string {
 /** Sorted, de-duplicated emotion ids in catalog order (order never affects the prompt). */
 export function canonicalEmotionIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  const selected = new Set(
-    value.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
-  );
+  const ids = value
+    .filter((e): e is string => typeof e === 'string')
+    .map((e) => e.trim())
+    .filter((e) => e.length > 0);
+  const selected = new Set(ids);
   const ordered: string[] = [];
   for (const opt of EMOTION_OPTIONS) {
     if (selected.has(opt.id)) {

@@ -10,12 +10,44 @@ import {
   hasProOnlySettings,
   resolveCustomTuningBarState,
   sanitizeDownloadFilename,
+  shouldConfirmDiscard,
   summarizeTuningProfile,
   tuningMatchesDraft,
 } from '../src/utils/studioHelpers';
 import { createStarterPresets } from '../shared/catalog';
 
 describe('studio UI catalog and helpers', () => {
+  it('guards discard for dirty new and saved drafts but not pristine/clean ones', () => {
+    // Dirty saved preset switching to a different target -> confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: true, activePresetId: 'p1', targetPresetId: 'p2' })
+    ).toBe(true);
+    // Re-selecting the active saved preset reloads that same entity -> no confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: true, activePresetId: 'p1', targetPresetId: 'p1' })
+    ).toBe(false);
+    // Clean preset -> no confirm regardless of target
+    expect(
+      shouldConfirmDiscard({ isDirty: false, activePresetId: 'p1', targetPresetId: 'p2' })
+    ).toBe(false);
+    // Dirty NEW preset (activePresetId null) selecting a saved preset -> confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: true, activePresetId: null, targetPresetId: 'p1' })
+    ).toBe(true);
+    // Dirty new preset clicking "new" again (target null) replaces the draft -> confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: true, activePresetId: null, targetPresetId: null })
+    ).toBe(true);
+    // Pristine (untouched) new draft -> nothing to lose -> no confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: false, activePresetId: null, targetPresetId: 'p1' })
+    ).toBe(false);
+    // Dirty saved preset starting a brand-new draft (target null) -> confirm
+    expect(
+      shouldConfirmDiscard({ isDirty: true, activePresetId: 'p1', targetPresetId: null })
+    ).toBe(true);
+  });
+
   it('provides valid quick vibe presets with safe control ranges', () => {
     expect(QUICK_VIBES.length).toBeGreaterThanOrEqual(5);
     const ids = new Set(QUICK_VIBES.map((v) => v.id));

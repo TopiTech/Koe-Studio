@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isValidDatasetFormatId } from '../shared/datasetFormats';
-import { sanitizeStability } from '../shared/stability';
+import { canonicalEmotionIds, sanitizeStability } from '../shared/stability';
 import type {
   DatasetFormatId,
   DesignVoiceRequest,
@@ -144,9 +144,7 @@ function toGenerateTtsRequest(body: Record<string, unknown>): GenerateTtsRequest
     energy: typeof c.energy === 'number' ? c.energy : 0,
     expressiveness: typeof c.expressiveness === 'number' ? c.expressiveness : 0,
     intimacy: typeof c.intimacy === 'number' ? c.intimacy : 0,
-    emotions: Array.isArray(c.emotions)
-      ? c.emotions.filter((e): e is string => typeof e === 'string')
-      : [],
+    emotions: canonicalEmotionIds(c.emotions),
     role: typeof c.role === 'string' ? c.role : '',
     accent: typeof c.accent === 'string' ? c.accent : '',
     customStyle: typeof c.customStyle === 'string' ? c.customStyle : '',
@@ -167,6 +165,10 @@ function toGenerateTtsRequest(body: Record<string, unknown>): GenerateTtsRequest
     if (first === second) {
       return '2話者モードでは異なる話者名を指定してください';
     }
+  }
+
+  if (body.mode === 'multi' && speakers.length < 2) {
+    return '2話者モードには話者が2つ必要です。話者を追加してください。';
   }
 
   return {
@@ -689,6 +691,11 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         return;
       }
       if (!res.headersSent) {
+        // Preparation/early-stream errors may have set ZIP headers without
+        // flushing them; clear them so a JSON error is not saved as a .zip.
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Disposition');
+        res.removeHeader('Cache-Control');
         sendDatasetError(res, err, 'データセットZIPの生成に失敗しました');
       } else if (!res.destroyed) {
         res.destroy(err instanceof Error ? err : new Error(String(err)));

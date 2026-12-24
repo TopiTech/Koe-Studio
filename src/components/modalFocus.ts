@@ -1,0 +1,81 @@
+import { useEffect, useRef } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isVisible(element: HTMLElement): boolean {
+  // getClientRects is empty for display:none elements (e.g. hidden file inputs),
+  // yet works for position:fixed containers unlike offsetParent checks.
+  return element.getClientRects().length > 0;
+}
+
+/**
+ * Moves keyboard focus into a modal dialog on open, traps Tab/Shift+Tab within
+ * it, and restores focus to the previously focused control on unmount.
+ * Escape/backdrop close behaviour is left to the caller.
+ */
+export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
+  const containerRef = useRef<T | null>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+
+    const focusables = (): HTMLElement[] =>
+      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isVisible);
+
+    const autofocusTarget = container.querySelector<HTMLElement>('[data-modal-autofocus]');
+    if (autofocusTarget && container.contains(autofocusTarget) && isVisible(autofocusTarget)) {
+      autofocusTarget.focus();
+    } else {
+      const initial = focusables();
+      if (initial.length > 0) {
+        initial[0].focus();
+      } else {
+        container.setAttribute('tabindex', '-1');
+        container.focus();
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const items = focusables();
+      if (items.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const outside = !active || !container.contains(active);
+
+      if (event.shiftKey) {
+        if (outside || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (outside || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      if (
+        previouslyFocused &&
+        document.contains(previouslyFocused) &&
+        typeof previouslyFocused.focus === 'function'
+      ) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
+
+  return containerRef;
+}

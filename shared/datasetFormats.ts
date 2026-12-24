@@ -144,7 +144,8 @@ for raw in src.read_text(encoding="utf-8").splitlines():
     abs_wav = (base_dir / rel_path).as_posix()
     lines.append(f"{abs_wav}|{speaker}|{lang}|{text}")
 
-dst.write_text(("\\n".join(lines) + "\\n") if lines else "", encoding="utf-8", newline="\\n")
+with open(dst, "w", encoding="utf-8", newline="\\n") as f:
+    f.write(("\\n".join(lines) + "\\n") if lines else "")
 print(f"Wrote {len(lines)} lines for speaker '${slug}' -> {dst}")
 `;
 }

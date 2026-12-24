@@ -19,6 +19,7 @@ import {
 } from '../shared/datasetFormats';
 import { clampSlider, compileStyleInstruction } from '../shared/promptCompiler';
 import {
+  canonicalEmotionIds,
   cloneStability,
   derivePresetSeed,
   isValidFingerprint,
@@ -324,7 +325,7 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
         : DEFAULT_CONTROLS.intimacy,
     emotions:
       rawControls && Array.isArray(rawControls.emotions)
-        ? rawControls.emotions.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        ? canonicalEmotionIds(rawControls.emotions)
         : [...DEFAULT_CONTROLS.emotions],
     role: rawControls && typeof rawControls.role === 'string' ? rawControls.role : DEFAULT_CONTROLS.role,
     accent: rawControls && typeof rawControls.accent === 'string' ? rawControls.accent : DEFAULT_CONTROLS.accent,
@@ -1385,15 +1386,45 @@ export class DatasetJobManager {
         );
       }
 
+      const hasRvc = formats.includes('rvc');
       const includedUtterances: DatasetUtterance[] = [];
+      let rvcProjectedPcmBytes = 0;
       for (const u of job.utterances) {
-        if (u.status === 'done' && (await this.fileExists(this.wavFile(job.id, u.id)))) {
-          includedUtterances.push({ ...u, flags: [...u.flags] });
+        if (u.status !== 'done') continue;
+        const wavPath = this.wavFile(job.id, u.id);
+        let fileSize = 0;
+        try {
+          const stat = await fs.stat(wavPath);
+          if (!stat.isFile()) continue;
+          fileSize = stat.size;
+        } catch {
+          // WAV missing on disk: skip, matching the previous existence check.
+          continue;
+        }
+        includedUtterances.push({ ...u, flags: [...u.flags] });
+        if (hasRvc) {
+          // Master clips are 24kHz mono 16-bit WAV; RVC export may resample to
+          // 40/48kHz, so scale the on-disk payload to the target rate.
+          rvcProjectedPcmBytes += Math.ceil(fileSize * (rvcSampleRate / 24000));
         }
       }
 
       if (includedUtterances.length === 0) {
         throw new DatasetHttpError(400, '完了済みの音声ファイルがまだありません。');
+      }
+
+      if (hasRvc) {
+        const silenceBytes = Math.round(rvcSampleRate * RVC_SILENCE_SEC) * 2;
+        rvcProjectedPcmBytes += silenceBytes * Math.max(0, includedUtterances.length - 1);
+        // Resampler/padding margin so the projection is a safe upper bound.
+        const projectedWithMargin =
+          rvcProjectedPcmBytes + Math.ceil(rvcProjectedPcmBytes * 0.01) + 4096;
+        if (projectedWithMargin > 0xffffffff - 36) {
+          throw new DatasetHttpError(
+            400,
+            'RVC用の結合WAVがWAV形式のサイズ上限（約4GB）を超える見込みです。出力する発話数を減らすか、RVC以外の形式でダウンロードしてください。'
+          );
+        }
       }
 
       const speakerSlug = sanitizeSpeakerSlug(
@@ -1403,7 +1434,7 @@ export class DatasetJobManager {
       const stamp = formatTimestampForPath(this.now());
       const rootDir = `${speakerSlug}_${stamp}`;
 
-      return {
+      const prepared: PreparedDatasetZip = {
         filename: `${rootDir}.zip`,
         rootDir,
         job: cloneDetail(job),
@@ -1413,6 +1444,11 @@ export class DatasetJobManager {
         rvcSampleRate,
         includedUtterances,
       };
+      // Reserve the download slot while holding the job lock. deleteJob/retryJob
+      // chain on this same lock and check activeDownloads, so they observe the
+      // reservation and return 409 instead of racing ZIP preparation/streaming.
+      this.activeDownloads.set(job.id, (this.activeDownloads.get(job.id) ?? 0) + 1);
+      return prepared;
     });
   }
 
@@ -1426,7 +1462,8 @@ export class DatasetJobManager {
     const manager = this;
     const mtime = this.now();
 
-    this.activeDownloads.set(job.id, (this.activeDownloads.get(job.id) ?? 0) + 1);
+    // The download slot was acquired by prepareDatasetZip while holding the
+    // job lock; the finally block below owns its release.
     try {
       if (!this.jobs.has(job.id)) {
         throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');

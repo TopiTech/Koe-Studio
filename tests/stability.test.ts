@@ -9,6 +9,7 @@ import { createVoiceStabilizer } from '../server/ttsService';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import { buildGeminiTtsPayload, compileStyleInstruction } from '../shared/promptCompiler';
 import {
+  canonicalEmotionIds,
   DEFAULT_STABILITY,
   derivePresetSeed,
   fingerprintDistance,
@@ -104,6 +105,39 @@ function makeRequest(overrides: Partial<GenerateTtsRequest> = {}): GenerateTtsRe
     ...overrides,
   };
 }
+
+describe('emotion id canonicalization', () => {
+  it('trims padded ids, de-duplicates across padding, and drops blank/non-string entries', () => {
+    expect(canonicalEmotionIds([' calm '])).toEqual(['calm']);
+    expect(canonicalEmotionIds(['calm', ' calm '])).toEqual(['calm']);
+    expect(canonicalEmotionIds(['   ', 'calm'])).toEqual(['calm']);
+    expect(canonicalEmotionIds([' playful ', 'calm', '  '])).toEqual(['calm', 'playful']);
+    expect(canonicalEmotionIds('not-an-array')).toEqual([]);
+    expect(canonicalEmotionIds([1, true, null, 'calm'])).toEqual(['calm']);
+  });
+
+  it('compiles padded emotion ids identically to clean ids in prompt and seed', () => {
+    const paddedControls = { ...DEFAULT_CONTROLS, emotions: [' calm '] };
+    const cleanControls = { ...DEFAULT_CONTROLS, emotions: ['calm'] };
+
+    const paddedStyle = compileStyleInstruction(paddedControls);
+    const cleanStyle = compileStyleInstruction(cleanControls);
+    expect(paddedStyle).toBe(cleanStyle);
+    expect(paddedStyle).toContain('Mood:');
+
+    const seedFor = (emotions: string[]) =>
+      derivePresetSeed({
+        model: 'gemini-3.8-flash-tts',
+        mode: 'single',
+        voiceName: 'Kore',
+        speakers: [],
+        controls: { ...DEFAULT_CONTROLS, emotions },
+        useManualStyleOverride: false,
+        manualStyleOverride: '',
+      });
+    expect(seedFor([' calm '])).toBe(seedFor(['calm']));
+  });
+});
 
 describe('stability configuration resolution', () => {
   it('pins seed and always sends temperature while enabled (even when the slider is off)', () => {

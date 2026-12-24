@@ -1,5 +1,6 @@
 import { Keyboard, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
+import { useModalFocusTrap } from './modalFocus';
 
 interface ShortcutsModalProps {
   onClose: () => void;
@@ -17,6 +18,7 @@ const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string }> = [
 
 export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
   const backdropMouseDownRef = useRef(false);
+  const containerRef = useModalFocusTrap<HTMLDivElement>();
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -30,6 +32,7 @@ export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
 
   return (
     <div
+      ref={containerRef}
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"

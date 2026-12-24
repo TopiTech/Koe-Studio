@@ -20,6 +20,7 @@ import type {
   VoicePreset,
 } from '../../shared/types';
 import { estimateDatasetGeneration } from '../utils/studioHelpers';
+import { useModalFocusTrap } from './modalFocus';
 
 const STORAGE_KEY_FORMATS = 'koe-studio:dataset-formats';
 const MAX_CUSTOM_TXT_BYTES = 2 * 1024 * 1024;
@@ -82,6 +83,7 @@ export function DatasetExportDialog({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isMountedRef = useRef(true);
   const backdropMouseDownRef = useRef(false);
+  const containerRef = useModalFocusTrap<HTMLDivElement>();
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -240,6 +242,7 @@ export function DatasetExportDialog({
 
   return (
     <div
+      ref={containerRef}
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -297,6 +300,7 @@ export function DatasetExportDialog({
                 id="dataset-speaker-slug"
                 type="text"
                 className="text-input mono"
+                data-modal-autofocus="true"
                 value={speakerSlug}
                 onChange={(e) => setSpeakerSlug(e.target.value)}
                 placeholder="例: my_voice"

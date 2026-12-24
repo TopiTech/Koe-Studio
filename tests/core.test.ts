@@ -567,6 +567,28 @@ describe('LocalStore', () => {
     await store.flush();
   });
 
+  it('re-seeds missing data files at runtime without restarting the store', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-enoent-'));
+    tempDirs.push(tmp);
+
+    const store = new LocalStore(tmp);
+    expect((await store.listPresets()).length).toBeGreaterThanOrEqual(5);
+    expect(await store.listTakes()).toEqual([]);
+
+    // Files disappear after successful boot (external cleanup/AV, or a failed
+    // corruption-recovery rename). The same store instance must self-heal.
+    await fs.rm(path.join(tmp, 'data', 'presets.json'), { force: true });
+    await fs.rm(path.join(tmp, 'data', 'history.json'), { force: true });
+
+    const reseededPresets = await store.listPresets();
+    expect(reseededPresets.length).toBeGreaterThanOrEqual(5);
+    expect(await store.listTakes()).toEqual([]);
+
+    await fs.access(path.join(tmp, 'data', 'presets.json'));
+    await fs.access(path.join(tmp, 'data', 'history.json'));
+    await store.flush();
+  });
+
   it('surfaces Gemini API errors from listCustomVoices and reports seedApplied=false on seed fallback', async () => {
     const prevKey = process.env.GEMINI_API_KEY;
     const prevFetch = globalThis.fetch;
@@ -623,6 +645,48 @@ describe('LocalStore', () => {
       });
       expect(callNum).toBe(2);
       expect(res.seedApplied).toBe(false);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
+  });
+
+  it('surfaces promptFeedback safety blocks as non-retryable 400 errors', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    try {
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      await expect(
+        generateGeminiTts({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          temperature: 0.3,
+          useTemperature: true,
+          controls: DEFAULT_CONTROLS,
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          script: 'ブロックされる可能性のあるテキスト',
+          stability: {
+            enabled: true,
+            seed: 42,
+            candidates: 1,
+            temperatureCap: 0.3,
+            loudnessNormalize: false,
+            driftGuard: false,
+            maxDrift: 0.35,
+            anchorFingerprint: null,
+          },
+        })
+      ).rejects.toMatchObject({ retryable: false, status: 400 });
     } finally {
       globalThis.fetch = prevFetch;
       if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
