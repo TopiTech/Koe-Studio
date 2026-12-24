@@ -149,6 +149,7 @@ export function CustomTuningsBar({
             type="text"
             className="text-input"
             placeholder="設定名（例: バトル、ささやき、落ち着いた語り）"
+            aria-label="新しいカスタム設定の名前"
             maxLength={80}
             value={newName}
             autoFocus

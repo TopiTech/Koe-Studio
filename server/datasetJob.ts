@@ -52,6 +52,7 @@ import {
 import {
   cleanupOrphanedTempFiles,
   isPlainObject,
+  quarantineCorruptFile,
   writeFileAtomic,
   writeJsonAtomic,
 } from './fsUtil';
@@ -70,6 +71,15 @@ const MAX_UTTERANCES_PER_JOB = 5000;
 const MAX_UTTERANCE_CHARS = 2000;
 const RVC_SILENCE_SEC = 0.3;
 const RETRY_SEED_STRIDE = 1000003;
+const MAX_PROJECTED_ZIP_BYTES = 1.5 * 1024 * 1024 * 1024;
+
+function sanitizeJobErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/[A-Za-z]:[\\/][^\s:]+|\/[^\s:]+/g, '[path]')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .slice(0, 300);
+}
 
 export class DatasetHttpError extends Error {
   readonly status: number;
@@ -534,6 +544,19 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
         : typeof rawDrift === 'number' && Number.isFinite(rawDrift) && rawDrift >= 0
           ? rawDrift
           : undefined;
+    const error = typeof raw.error === 'string' ? raw.error : undefined;
+    const driftWarning =
+      typeof raw.driftWarning === 'boolean' ? raw.driftWarning : undefined;
+    const qualityRetries =
+      typeof raw.qualityRetries === 'number' &&
+      Number.isFinite(raw.qualityRetries) &&
+      raw.qualityRetries >= 0
+        ? Math.floor(raw.qualityRetries)
+        : undefined;
+    const updatedAt =
+      typeof raw.updatedAt === 'string' && !Number.isNaN(Date.parse(raw.updatedAt))
+        ? raw.updatedAt
+        : undefined;
     if (
       subset !== raw.subset ||
       status !== raw.status ||
@@ -544,6 +567,10 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
       peakDb !== rawPeakDb ||
       clippingRatio !== rawClipping ||
       driftDistance !== rawDrift ||
+      error !== raw.error ||
+      driftWarning !== raw.driftWarning ||
+      qualityRetries !== raw.qualityRetries ||
+      updatedAt !== raw.updatedAt ||
       !Array.isArray(raw.flags) ||
       flags.length !== rawFlags.length
     ) {
@@ -560,6 +587,10 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
       peakDb,
       clippingRatio,
       driftDistance,
+      error,
+      driftWarning,
+      qualityRetries,
+      updatedAt,
       flags,
     });
   }
@@ -594,6 +625,7 @@ export class DatasetJobManager {
   private readonly activePrepared = new WeakSet<PreparedDatasetZip>();
   private initPromise: Promise<void> | null = null;
   private initialized = false;
+  private shuttingDown = false;
 
   constructor(baseDir: string, store: LocalStore, deps?: DatasetJobDeps) {
     this.datasetsDir = path.join(baseDir, 'data', 'datasets');
@@ -666,7 +698,11 @@ export class DatasetJobManager {
         await writeJsonAtomic(this.jobFile(job.id), snapshot);
       });
     this.persistQueues.set(job.id, next);
-    return next;
+    return next.finally(() => {
+      if (this.persistQueues.get(job.id) === next) {
+        this.persistQueues.delete(job.id);
+      }
+    });
   }
 
   async initialize(): Promise<void> {
@@ -725,8 +761,12 @@ export class DatasetJobManager {
         if (dirty) {
           await this.persistJob(job);
         }
-      } catch {
-        // Skip unreadable job directory
+      } catch (err) {
+        const backup = await quarantineCorruptFile(file);
+        console.warn(
+          `Corrupted dataset job at ${entry} (backed up to ${backup ?? '(failed)'}); skipping.`,
+          err
+        );
       }
     }
   }
@@ -793,7 +833,8 @@ export class DatasetJobManager {
     const corpusEntries = resolveCorpusEntries(
       corpusPreset,
       customText,
-      Boolean(req.appendCustomToCorpus)
+      Boolean(req.appendCustomToCorpus),
+      MAX_UTTERANCES_PER_JOB + 1
     );
     if (corpusEntries.length === 0) {
       throw new DatasetHttpError(400, '読み上げる台本が0件です。コーパスまたは独自テキストを確認してください。');
@@ -879,7 +920,10 @@ export class DatasetJobManager {
 
     const nowDate = this.now();
     const nowIso = nowDate.toISOString();
-    const jobId = `ds-${nowDate.getTime()}-${crypto.randomBytes(3).toString('hex')}`;
+    let jobId = `ds-${nowDate.getTime()}-${crypto.randomBytes(3).toString('hex')}`;
+    while (this.jobs.has(jobId) || (await this.fileExists(this.jobFile(jobId)))) {
+      jobId = `ds-${nowDate.getTime()}-${crypto.randomBytes(3).toString('hex')}`;
+    }
     const utterances: DatasetUtterance[] = corpusEntries.map((entry) => ({
       id: entry.id,
       subset: entry.subset,
@@ -927,16 +971,20 @@ export class DatasetJobManager {
   }
 
   private startRunner(job: DatasetJobDetail): void {
-    if (this.runners.has(job.id)) return;
+    if (this.shuttingDown || this.runners.has(job.id)) return;
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
 
-    const runner = this.runJob(job, controller).finally(() => {
-      this.runners.delete(job.id);
-      if (this.controllers.get(job.id) === controller) {
-        this.controllers.delete(job.id);
-      }
-    });
+    // Defer the first state transition to a microtask so the creating HTTP
+    // response reports the initialized 'queued' status.
+    const runner = Promise.resolve()
+      .then(() => this.runJob(job, controller))
+      .finally(() => {
+        this.runners.delete(job.id);
+        if (this.controllers.get(job.id) === controller) {
+          this.controllers.delete(job.id);
+        }
+      });
     this.runners.set(job.id, runner);
   }
 
@@ -954,6 +1002,7 @@ export class DatasetJobManager {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     for (const [jobId, controller] of this.controllers.entries()) {
       const job = this.jobs.get(jobId);
       if (job && (job.status === 'running' || job.status === 'queued')) {
@@ -1040,10 +1089,12 @@ export class DatasetJobManager {
   }
 
   private async runJob(job: DatasetJobDetail, controller: AbortController): Promise<void> {
+    let workers: Promise<void>[] = [];
     try {
       job.status = 'running';
       job.startedAt = job.startedAt ?? this.now().toISOString();
       job.pauseReason = undefined;
+      job.lastError = undefined;
       await this.persistJob(job);
 
       let nextAllowedAt = 0;
@@ -1089,17 +1140,13 @@ export class DatasetJobManager {
           if (idx >= queue.length) return;
 
           const utterance = queue[idx];
-          const existingWav = this.wavFile(job.id, utterance.id);
-          if (utterance.status === 'done' && (await this.fileExists(existingWav))) {
-            continue;
-          }
-
           await this.processUtterance(job, utterance, controller, waitForSlot, setCooldown);
         }
       };
 
       const workerCount = Math.max(1, Math.min(job.options.concurrency, Math.max(1, queue.length)));
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      workers = Array.from({ length: workerCount }, () => worker());
+      await Promise.all(workers);
 
       // Reset any interrupted running utterances back to pending
       for (const u of job.utterances) {
@@ -1119,13 +1166,14 @@ export class DatasetJobManager {
       await this.persistJob(job);
     } catch (err) {
       controller.abort();
+      await Promise.allSettled(workers);
       for (const u of job.utterances) {
         if (u.status === 'running') {
           u.status = 'pending';
         }
       }
       if (job.status === 'running' || job.status === 'queued') {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeJobErrorMessage(err);
         job.status = 'paused';
         job.lastError = msg;
         job.pauseReason = `予期しないエラーにより一時停止しました: ${msg}`;
@@ -1141,6 +1189,7 @@ export class DatasetJobManager {
     waitForSlot: (signal: AbortSignal) => Promise<void>,
     setCooldown: (delayMs: number) => void
   ): Promise<void> {
+    if (controller.signal.aborted || !this.jobs.has(job.id)) return;
     utterance.status = 'running';
     utterance.error = undefined;
     utterance.updatedAt = this.now().toISOString();
@@ -1202,7 +1251,7 @@ export class DatasetJobManager {
           return;
         }
 
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeJobErrorMessage(err);
         job.lastError = msg;
 
         if (err instanceof GeminiApiError && err.quotaKind === 'rpd') {
@@ -1281,7 +1330,7 @@ export class DatasetJobManager {
           result.rawMetrics ?? undefined
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeJobErrorMessage(err);
         job.lastError = msg;
         if (bestCandidate) {
           break;
@@ -1326,7 +1375,7 @@ export class DatasetJobManager {
 
     if (!bestCandidate) {
       utterance.status = 'failed';
-      utterance.error = job.lastError || '音声生成に失敗しました。';
+      utterance.error = utterance.error || job.lastError || '音声生成に失敗しました。';
       utterance.updatedAt = this.now().toISOString();
       await this.persistJob(job);
       return;
@@ -1337,7 +1386,13 @@ export class DatasetJobManager {
       return;
     }
 
-    await writeFileAtomic(this.wavFile(job.id, utterance.id), bestCandidate.buffer);
+    const wavPath = this.wavFile(job.id, utterance.id);
+    await writeFileAtomic(wavPath, bestCandidate.buffer);
+    if (!this.jobs.has(job.id) || controller.signal.aborted) {
+      await fs.unlink(wavPath).catch(() => undefined);
+      utterance.status = 'pending';
+      return;
+    }
 
     // Lock the voice anchor only after a validated, non-silent take is committed.
     if (
@@ -1450,7 +1505,10 @@ export class DatasetJobManager {
         }
         await this.persistJob(job);
       }
-      return cloneDetail(job);
+      const prevRunner = this.runners.get(jobId);
+      if (prevRunner) await prevRunner;
+      const current = this.jobs.get(jobId);
+      return current ? cloneDetail(current) : cloneDetail(job);
     });
   }
 
@@ -1538,14 +1596,28 @@ export class DatasetJobManager {
 
   async prepareDatasetZip(
     jobId: string,
-    opts: DatasetDownloadOptions
+    opts: DatasetDownloadOptions,
+    signal?: AbortSignal
   ): Promise<PreparedDatasetZip> {
     this.assertJobId(jobId);
+    if (signal?.aborted) {
+      const err = new Error('処理が中断されました。');
+      err.name = 'AbortError';
+      throw err;
+    }
     return this.withJobLock(jobId, async () => {
+      if (signal?.aborted) {
+        const err = new Error('処理が中断されました。');
+        err.name = 'AbortError';
+        throw err;
+      }
       const job = this.jobs.get(jobId);
       if (!job) throw new DatasetHttpError(404, '指定されたジョブが見つかりません。');
 
       const rawFormats = opts.formats === undefined ? job.options.formats : opts.formats;
+      if (!Array.isArray(rawFormats) || rawFormats.length === 0) {
+        throw new DatasetHttpError(400, '出力ツールを1つ以上選択してください。');
+      }
       const invalidFormat = rawFormats.find(
         (f) => typeof f !== 'string' || !isValidDatasetFormatId(f)
       );
@@ -1576,11 +1648,26 @@ export class DatasetJobManager {
           '選択した出力形式のリサンプリングには ffmpeg が必要です。ffmpeg をインストールするか 24kHz 形式のみを選択してください。'
         );
       }
+      if (signal?.aborted) {
+        const err = new Error('処理が中断されました。');
+        err.name = 'AbortError';
+        throw err;
+      }
 
       const hasRvc = formats.includes('rvc');
+      const hasSbv2 = formats.includes('sbv2');
+      const hasGptSovits = formats.includes('gpt-sovits');
+      const hasPiper = formats.includes('piper');
+      const hasCoeiroink = formats.includes('coeiroink');
       const includedUtterances: DatasetUtterance[] = [];
       let rvcProjectedPcmBytes = 0;
+      let projectedZipBytes = 8 * 1024 * 1024;
       for (const u of job.utterances) {
+        if (signal?.aborted) {
+          const err = new Error('処理が中断されました。');
+          err.name = 'AbortError';
+          throw err;
+        }
         if (u.status !== 'done') continue;
         const wavPath = this.wavFile(job.id, u.id);
         let fileSize = 0;
@@ -1593,10 +1680,23 @@ export class DatasetJobManager {
           continue;
         }
         includedUtterances.push({ ...u, flags: [...u.flags] });
+        const estimateAtRate = (rate: number) => 44 + Math.ceil(fileSize * (rate / 24000));
+        if (hasSbv2) projectedZipBytes += estimateAtRate(sbv2SampleRate);
+        if (hasGptSovits) projectedZipBytes += fileSize;
+        if (hasPiper) projectedZipBytes += estimateAtRate(22050);
+        if (hasCoeiroink) projectedZipBytes += estimateAtRate(44100);
         if (hasRvc) {
           // Master clips are 24kHz mono 16-bit WAV; RVC export may resample to
           // 40/48kHz, so scale the on-disk payload to the target rate.
-          rvcProjectedPcmBytes += Math.ceil(fileSize * (rvcSampleRate / 24000));
+          const rvcEstimate = estimateAtRate(rvcSampleRate);
+          projectedZipBytes += rvcEstimate;
+          rvcProjectedPcmBytes += Math.max(0, rvcEstimate - 44);
+        }
+        if (projectedZipBytes > MAX_PROJECTED_ZIP_BYTES) {
+          throw new DatasetHttpError(
+            400,
+            'エクスポートの見込みサイズが安全上限（約1.5GB）を超えました。出力形式または発話数を減らしてください。'
+          );
         }
       }
 
@@ -1610,7 +1710,7 @@ export class DatasetJobManager {
         // Resampler/padding margin so the projection is a safe upper bound.
         const projectedWithMargin =
           rvcProjectedPcmBytes + Math.ceil(rvcProjectedPcmBytes * 0.01) + 4096;
-        if (projectedWithMargin > 0xffffffff - 36) {
+        if (44 + projectedWithMargin > 0xffffffff + 8) {
           throw new DatasetHttpError(
             400,
             'RVC用の結合WAVがWAV形式のサイズ上限（約4GB）を超える見込みです。出力する発話数を減らすか、RVC以外の形式でダウンロードしてください。'

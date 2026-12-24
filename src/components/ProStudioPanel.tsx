@@ -86,9 +86,12 @@ export function ProStudioPanel({
   const [tab, setTab] = useState<ProTabId>('stability');
   const [copiedKey, setCopiedKey] = useState<'style' | 'json' | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -129,6 +132,7 @@ export function ProStudioPanel({
   const copyText = async (text: string, key: 'style' | 'json', label: string) => {
     try {
       await navigator.clipboard.writeText(text);
+      if (!isMountedRef.current) return;
       setCopiedKey(key);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -144,7 +148,7 @@ export function ProStudioPanel({
   };
 
   const handleRandomSeed = () => {
-    const next = Math.floor(Math.random() * MAX_STABILITY_SEED);
+    const next = Math.floor(Math.random() * (MAX_STABILITY_SEED + 1));
     onUpdateStability({ seed: next });
     onToast(`シードを ${next} に設定しました`);
   };
@@ -168,6 +172,8 @@ export function ProStudioPanel({
           <button
             type="button"
             role="tab"
+            id="pro-tab-stability"
+            aria-controls="pro-tabpanel-stability"
             aria-selected={tab === 'stability'}
             className={`pro-tab ${tab === 'stability' ? 'active' : ''}`}
             onClick={() => setTab('stability')}
@@ -178,6 +184,8 @@ export function ProStudioPanel({
           <button
             type="button"
             role="tab"
+            id="pro-tab-prompt"
+            aria-controls="pro-tabpanel-prompt"
             aria-selected={tab === 'prompt'}
             className={`pro-tab ${tab === 'prompt' ? 'active' : ''}`}
             onClick={() => setTab('prompt')}
@@ -188,6 +196,8 @@ export function ProStudioPanel({
           <button
             type="button"
             role="tab"
+            id="pro-tab-fingerprint"
+            aria-controls="pro-tabpanel-fingerprint"
             aria-selected={tab === 'fingerprint'}
             className={`pro-tab ${tab === 'fingerprint' ? 'active' : ''}`}
             onClick={() => setTab('fingerprint')}
@@ -198,7 +208,12 @@ export function ProStudioPanel({
         </div>
       </div>
 
-      <div className="pro-console-body">
+      <div
+        className="pro-console-body"
+        role="tabpanel"
+        id={`pro-tabpanel-${tab}`}
+        aria-labelledby={`pro-tab-${tab}`}
+      >
         {tab === 'stability' && (
           <div className="pro-stack">
             {/* Temperature */}

@@ -32,6 +32,7 @@ import { buildGeminiTtsPayload, clampSlider, compileStyleInstruction } from '../
 import {
   cloneStability,
   DEFAULT_STABILITY,
+  MAX_SPEAKER_LABEL_LENGTH,
   resolveStabilityRuntime,
 } from '../shared/stability';
 import type {
@@ -196,6 +197,8 @@ export function App() {
   const deletingVoiceIdRef = useRef<string | null>(null);
   const playbackIntentRef = useRef(0);
   const datasetFetchSeqRef = useRef(0);
+  const presetMutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const localMutationCountRef = useRef(0);
   const activePresetIdRef = useRef<string | null>(activePresetId);
   activePresetIdRef.current = activePresetId;
   const newDraftBaselineJsonRef = useRef(INITIAL_NEW_DRAFT_JSON);
@@ -214,14 +217,25 @@ export function App() {
   compareBIdRef.current = compareBId;
 
   const showToast = useCallback((msg: string) => {
+    if (!isMountedRef.current) return;
     setToast(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null;
-      setToast(null);
+      if (isMountedRef.current) setToast(null);
     }, 2600);
+  }, []);
+
+  const runPresetMutation = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    localMutationCountRef.current += 1;
+    const task = presetMutationQueueRef.current.then(fn, fn);
+    presetMutationQueueRef.current = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
   }, []);
 
   const setProModePersist = useCallback(
@@ -289,6 +303,7 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    const mutationsAtLoadStart = localMutationCountRef.current;
     (async () => {
       const results = await Promise.allSettled([
         api.getHealth(controller.signal),
@@ -319,13 +334,17 @@ export function App() {
         );
       }
 
+      const noLocalMutations = localMutationCountRef.current === mutationsAtLoadStart;
+
       if (presetsRes.status === 'fulfilled') {
-        const loadedPresets = presetsRes.value;
-        setPresets(loadedPresets);
-        if (loadedPresets.length > 0) {
-          setActivePresetId(loadedPresets[0].id);
-          setDraft(toDraft(loadedPresets[0]));
-          setTagsInput(loadedPresets[0].tags.join(', '));
+        if (noLocalMutations) {
+          const loadedPresets = presetsRes.value;
+          setPresets(loadedPresets);
+          if (loadedPresets.length > 0) {
+            setActivePresetId(loadedPresets[0].id);
+            setDraft(toDraft(loadedPresets[0]));
+            setTagsInput(loadedPresets[0].tags.join(', '));
+          }
         }
       } else {
         errors.push(
@@ -336,10 +355,12 @@ export function App() {
       }
 
       if (takesRes.status === 'fulfilled') {
-        const loadedTakes = takesRes.value;
-        setTakes(loadedTakes);
-        if (loadedTakes.length > 0) {
-          setActiveTake(loadedTakes[0]);
+        if (noLocalMutations) {
+          const loadedTakes = takesRes.value;
+          setTakes(loadedTakes);
+          if (loadedTakes.length > 0) {
+            setActiveTake(loadedTakes[0]);
+          }
         }
       } else {
         errors.push(
@@ -361,6 +382,12 @@ export function App() {
 
       if (jobsRes.status === 'fulfilled') {
         setDatasetJobs(jobsRes.value);
+      } else {
+        errors.push(
+          jobsRes.reason instanceof Error
+            ? `ジョブ一覧取得: ${jobsRes.reason.message}`
+            : 'データセットジョブの読み込みに失敗しました'
+        );
       }
 
       if (errors.length > 0) {
@@ -378,15 +405,21 @@ export function App() {
     [datasetJobs]
   );
 
-  const refreshDatasetJobs = async (signal?: AbortSignal) => {
+  const refreshDatasetJobs = async (signal?: AbortSignal): Promise<boolean> => {
     const seq = ++datasetFetchSeqRef.current;
     try {
       const jobs = await api.listDatasetJobs(signal);
       if (!signal?.aborted && isMountedRef.current && seq === datasetFetchSeqRef.current) {
         setDatasetJobs(jobs);
       }
-    } catch {
-      // Ignore transient polling failures
+      return true;
+    } catch (err) {
+      if (signal === undefined && isMountedRef.current) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'データセットジョブ一覧の取得に失敗しました'
+        );
+      }
+      return false;
     }
   };
 
@@ -419,12 +452,20 @@ export function App() {
   }, [hasActiveDatasetJob]);
 
   const handleCreateDatasetJob = async (req: CreateDatasetJobRequest) => {
-    const job = await api.createDatasetJob(req);
-    const { utterances: _utterances, ...summary } = job;
-    setDatasetJobs((prev) => [summary, ...prev.filter((j) => j.id !== summary.id)]);
-    void refreshDatasetJobs();
-    setRightTab('datasets');
-    showToast(`データセット生成を開始しました（${job.stats.total}文）`);
+    localMutationCountRef.current += 1;
+    try {
+      const job = await api.createDatasetJob(req);
+      const { utterances: _utterances, ...summary } = job;
+      if (!isMountedRef.current) return;
+      setDatasetJobs((prev) => [summary, ...prev.filter((j) => j.id !== summary.id)]);
+      void refreshDatasetJobs();
+      setRightTab('datasets');
+      showToast(`データセット生成を開始しました（${job.stats.total}文）`);
+    } catch (err) {
+      // A timed-out POST may still have created a job on the server; recover the list.
+      void refreshDatasetJobs();
+      throw err;
+    }
   };
 
   const handlePlayDatasetUtterance = (
@@ -463,6 +504,7 @@ export function App() {
       if (tagsInput.trim() !== '') return true;
       return JSON.stringify(draft) !== newDraftBaselineJsonRef.current;
     }
+    if (tagsInput !== activePreset.tags.join(', ')) return true;
     return JSON.stringify(toDraft(activePreset)) !== JSON.stringify(draft);
   }, [activePreset, draft, tagsInput]);
 
@@ -472,6 +514,7 @@ export function App() {
     if (!isDirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
+      e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
@@ -688,37 +731,41 @@ export function App() {
     const preSaveDraftJson = JSON.stringify(draft);
     const preSaveTagsInput = tagsInput;
     try {
-      const payload = { ...draft, tags: parseTags(tagsInput) };
-      if (targetPresetId) {
-        const updated = await api.updatePreset(targetPresetId, payload);
-        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-        if (
-          activePresetIdRef.current === targetPresetId &&
-          JSON.stringify(draftRef.current) === preSaveDraftJson &&
-          tagsInputRef.current === preSaveTagsInput
-        ) {
-          setDraft(toDraft(updated));
-          setTagsInput(updated.tags.join(', '));
-        }
-        showToast(`「${updated.name}」を保存しました`);
-      } else {
-        const created = await api.createPreset(payload);
-        setPresets((prev) => [created, ...prev]);
-        if (
-          activePresetIdRef.current === null &&
-          draftSessionRef.current === sessionAtSaveStart
-        ) {
-          setActivePresetId(created.id);
+      await runPresetMutation(async () => {
+        const payload = { ...draft, tags: parseTags(tagsInput) };
+        if (targetPresetId) {
+          const updated = await api.updatePreset(targetPresetId, payload);
+          if (!isMountedRef.current) return;
+          setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
           if (
+            activePresetIdRef.current === targetPresetId &&
             JSON.stringify(draftRef.current) === preSaveDraftJson &&
             tagsInputRef.current === preSaveTagsInput
           ) {
-            setDraft(toDraft(created));
-            setTagsInput(created.tags.join(', '));
+            setDraft(toDraft(updated));
+            setTagsInput(updated.tags.join(', '));
           }
+          showToast(`「${updated.name}」を保存しました`);
+        } else {
+          const created = await api.createPreset(payload);
+          if (!isMountedRef.current) return;
+          setPresets((prev) => [created, ...prev]);
+          if (
+            activePresetIdRef.current === null &&
+            draftSessionRef.current === sessionAtSaveStart
+          ) {
+            setActivePresetId(created.id);
+            if (
+              JSON.stringify(draftRef.current) === preSaveDraftJson &&
+              tagsInputRef.current === preSaveTagsInput
+            ) {
+              setDraft(toDraft(created));
+              setTagsInput(created.tags.join(', '));
+            }
+          }
+          showToast(`「${created.name}」を作成しました`);
         }
-        showToast(`「${created.name}」を作成しました`);
-      }
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '保存に失敗しました');
     } finally {
@@ -736,24 +783,27 @@ export function App() {
     const preSaveDraftJson = JSON.stringify(draft);
     const preSaveTagsInput = tagsInput;
     try {
-      const payload = {
-        ...draft,
-        name: `${draft.name.trim() || 'プリセット'} (コピー)`,
-        tags: parseTags(tagsInput),
-      };
-      const created = await api.createPreset(payload);
-      setPresets((prev) => [created, ...prev]);
-      if (
-        activePresetIdRef.current === targetPresetId &&
-        draftSessionRef.current === sessionAtSaveStart &&
-        JSON.stringify(draftRef.current) === preSaveDraftJson &&
-        tagsInputRef.current === preSaveTagsInput
-      ) {
-        setActivePresetId(created.id);
-        setDraft(toDraft(created));
-        setTagsInput(created.tags.join(', '));
-      }
-      showToast(`「${created.name}」として別名保存しました`);
+      await runPresetMutation(async () => {
+        const payload = {
+          ...draft,
+          name: `${draft.name.trim() || 'プリセット'} (コピー)`,
+          tags: parseTags(tagsInput),
+        };
+        const created = await api.createPreset(payload);
+        if (!isMountedRef.current) return;
+        setPresets((prev) => [created, ...prev]);
+        if (
+          activePresetIdRef.current === targetPresetId &&
+          draftSessionRef.current === sessionAtSaveStart &&
+          JSON.stringify(draftRef.current) === preSaveDraftJson &&
+          tagsInputRef.current === preSaveTagsInput
+        ) {
+          setActivePresetId(created.id);
+          setDraft(toDraft(created));
+          setTagsInput(created.tags.join(', '));
+        }
+        showToast(`「${created.name}」として別名保存しました`);
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '別名保存に失敗しました');
     } finally {
@@ -768,27 +818,30 @@ export function App() {
     setSaving(true);
     const deletingId = activePreset.id;
     try {
-      await api.deletePreset(deletingId);
-      const next = presetsRef.current.filter((p) => p.id !== deletingId);
-      setPresets((prev) => prev.filter((p) => p.id !== deletingId));
-      if (activePresetIdRef.current === deletingId) {
-        if (next.length > 0) {
-          draftSessionRef.current += 1;
-          setActivePresetId(next[0].id);
-          setDraft(toDraft(next[0]));
-          setTagsInput(next[0].tags.join(', '));
-          setErrorMsg(null);
-        } else {
-          const blank = createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id);
-          newDraftBaselineJsonRef.current = JSON.stringify(blank);
-          draftSessionRef.current += 1;
-          setActivePresetId(null);
-          setDraft(blank);
-          setTagsInput('');
-          setErrorMsg(null);
+      await runPresetMutation(async () => {
+        await api.deletePreset(deletingId);
+        if (!isMountedRef.current) return;
+        const next = presetsRef.current.filter((p) => p.id !== deletingId);
+        setPresets((prev) => prev.filter((p) => p.id !== deletingId));
+        if (activePresetIdRef.current === deletingId) {
+          if (next.length > 0) {
+            draftSessionRef.current += 1;
+            setActivePresetId(next[0].id);
+            setDraft(toDraft(next[0]));
+            setTagsInput(next[0].tags.join(', '));
+            setErrorMsg(null);
+          } else {
+            const blank = createBlankDraft(models[0]?.id || DEFAULT_TTS_MODELS[0].id);
+            newDraftBaselineJsonRef.current = JSON.stringify(blank);
+            draftSessionRef.current += 1;
+            setActivePresetId(null);
+            setDraft(blank);
+            setTagsInput('');
+            setErrorMsg(null);
+          }
         }
-      }
-      showToast('プリセットを削除しました');
+        showToast('プリセットを削除しました');
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '削除に失敗しました');
     } finally {
@@ -800,11 +853,16 @@ export function App() {
     if (busyFavoriteIdsRef.current.has(preset.id)) return;
     busyFavoriteIdsRef.current.add(preset.id);
     try {
-      const updated = await api.updatePreset(preset.id, { favorite: !preset.favorite });
-      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activePresetIdRef.current === updated.id) {
-        setDraft((prev) => ({ ...prev, favorite: updated.favorite }));
-      }
+      await runPresetMutation(async () => {
+        const latest = presetsRef.current.find((p) => p.id === preset.id);
+        if (!latest) return;
+        const updated = await api.updatePreset(preset.id, { favorite: !latest.favorite });
+        if (!isMountedRef.current) return;
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (activePresetIdRef.current === updated.id) {
+          setDraft((prev) => ({ ...prev, favorite: updated.favorite }));
+        }
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'お気に入り更新に失敗しました');
     } finally {
@@ -815,30 +873,36 @@ export function App() {
   const handleSetAnchor = async (take: TakeRecord) => {
     const targetPreset = activePreset;
     if (!targetPreset || !take.fingerprint || updatingAnchor) return;
+    const fingerprint = take.fingerprint;
     const sessionAtStart = draftSessionRef.current;
     setUpdatingAnchor(true);
     try {
-      const nextStability: StabilitySettings = {
-        ...cloneStability(targetPreset.stability),
-        anchorFingerprint: take.fingerprint,
-        driftGuard: true,
-      };
-      const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
-      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (
-        activePresetIdRef.current === targetPreset.id &&
-        draftSessionRef.current === sessionAtStart
-      ) {
-        setDraft((prev) => ({
-          ...prev,
-          stability: {
-            ...prev.stability,
-            anchorFingerprint: updated.stability?.anchorFingerprint ?? take.fingerprint ?? null,
-            driftGuard: true,
-          },
-        }));
-      }
-      showToast('このテイクの声質を基準（アンカー）に固定しました');
+      await runPresetMutation(async () => {
+        const latest = presetsRef.current.find((p) => p.id === targetPreset.id);
+        if (!latest) return;
+        const nextStability: StabilitySettings = {
+          ...cloneStability(latest.stability),
+          anchorFingerprint: fingerprint,
+          driftGuard: true,
+        };
+        const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
+        if (!isMountedRef.current) return;
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (
+          activePresetIdRef.current === targetPreset.id &&
+          draftSessionRef.current === sessionAtStart
+        ) {
+          setDraft((prev) => ({
+            ...prev,
+            stability: {
+              ...prev.stability,
+              anchorFingerprint: updated.stability?.anchorFingerprint ?? fingerprint,
+              driftGuard: true,
+            },
+          }));
+        }
+        showToast('このテイクの声質を基準（アンカー）に固定しました');
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'アンカーの保存に失敗しました');
     } finally {
@@ -852,22 +916,27 @@ export function App() {
     const sessionAtStart = draftSessionRef.current;
     setUpdatingAnchor(true);
     try {
-      const nextStability: StabilitySettings = {
-        ...cloneStability(targetPreset.stability),
-        anchorFingerprint: null,
-      };
-      const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
-      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (
-        activePresetIdRef.current === targetPreset.id &&
-        draftSessionRef.current === sessionAtStart
-      ) {
-        setDraft((prev) => ({
-          ...prev,
-          stability: { ...prev.stability, anchorFingerprint: null },
-        }));
-      }
-      showToast('声紋アンカーを解除しました');
+      await runPresetMutation(async () => {
+        const latest = presetsRef.current.find((p) => p.id === targetPreset.id);
+        if (!latest) return;
+        const nextStability: StabilitySettings = {
+          ...cloneStability(latest.stability),
+          anchorFingerprint: null,
+        };
+        const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
+        if (!isMountedRef.current) return;
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (
+          activePresetIdRef.current === targetPreset.id &&
+          draftSessionRef.current === sessionAtStart
+        ) {
+          setDraft((prev) => ({
+            ...prev,
+            stability: { ...prev.stability, anchorFingerprint: null },
+          }));
+        }
+        showToast('声紋アンカーを解除しました');
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'アンカーの解除に失敗しました');
     } finally {
@@ -877,7 +946,12 @@ export function App() {
 
   const handleExportPresets = () => {
     setHeaderMenuOpen(false);
-    const blob = new Blob([JSON.stringify(presets, null, 2)], { type: 'application/json' });
+    const json = JSON.stringify(presets, null, 2);
+    if (new Blob([json]).size > MAX_IMPORT_JSON_BYTES) {
+      setErrorMsg('書き出しサイズがインポート上限（4MB）を超えています。不要なプリセットを整理してください。');
+      return;
+    }
+    const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -915,9 +989,16 @@ export function App() {
         setErrorMsg('読み込むプリセットが0件です。');
         return;
       }
-      const merged = await api.importPresets(list, false);
-      setPresets(merged);
-      showToast(`${list.length}件のプリセットを読み込みました`);
+      await runPresetMutation(async () => {
+        const merged = await api.importPresets(list, false);
+        if (!isMountedRef.current) return;
+        setPresets((prev) => {
+          const byId = new Map(prev.map((p) => [p.id, p]));
+          for (const p of merged) byId.set(p.id, p);
+          return [...byId.values()];
+        });
+        showToast(`${list.length}件のプリセットを読み込みました`);
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'インポートに失敗しました');
     }
@@ -1216,17 +1297,7 @@ export function App() {
   };
 
   // Global keyboard shortcuts
-  const shortcutStateRef = useRef({
-    handleGenerate,
-    handleSave,
-    handleSelectCompareSlot,
-    proMode,
-    setProModePersist,
-    hasCompareA: Boolean(compareATake),
-    hasCompareB: Boolean(compareBTake),
-    showModal: showDatasetDialog || showShortcuts,
-  });
-  shortcutStateRef.current = {
+  const shortcutState = {
     handleGenerate,
     handleSave,
     handleSelectCompareSlot,
@@ -1236,6 +1307,8 @@ export function App() {
     hasCompareB: Boolean(compareBTake),
     showModal: showDatasetDialog || showShortcuts,
   };
+  const shortcutStateRef = useRef(shortcutState);
+  shortcutStateRef.current = shortcutState;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1256,19 +1329,19 @@ export function App() {
         return;
       }
 
-      if (e.altKey && !isMod && key === 'p' && !state.showModal) {
+      if (e.altKey && !isMod && e.code === 'KeyP' && !state.showModal) {
         e.preventDefault();
         state.setProModePersist(!state.proMode, true);
         return;
       }
 
-      if (e.altKey && !isMod && key === 'a' && !state.showModal && state.hasCompareA) {
+      if (e.altKey && !isMod && e.code === 'KeyA' && !state.showModal && state.hasCompareA) {
         e.preventDefault();
         state.handleSelectCompareSlot('a');
         return;
       }
 
-      if (e.altKey && !isMod && key === 'b' && !state.showModal && state.hasCompareB) {
+      if (e.altKey && !isMod && e.code === 'KeyB' && !state.showModal && state.hasCompareB) {
         e.preventDefault();
         state.handleSelectCompareSlot('b');
         return;
@@ -1722,12 +1795,15 @@ export function App() {
                           <input
                             type="text"
                             className="text-input"
+                            maxLength={MAX_SPEAKER_LABEL_LENGTH}
                             value={speaker.label}
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
                                 speakers: prev.speakers.map((s, i) =>
-                                  i === idx ? { ...s, label: e.target.value } : s
+                                  i === idx
+                                    ? { ...s, label: e.target.value.replace(/[:：]/g, '') }
+                                    : s
                                 ),
                               }))
                             }
@@ -2090,7 +2166,7 @@ export function App() {
                   previewFingerprint={previewAudio?.fingerprint ?? null}
                   compareFingerprint={analyzerCompareTake?.fingerprint ?? null}
                   compareLabel={analyzerCompareLabel}
-                  canPinAnchor={Boolean(activePreset)}
+                  canPinAnchor={Boolean(activePreset && activeTake?.presetId === activePreset.id)}
                   updatingAnchor={updatingAnchor}
                   onChangeTemperature={(temperature) =>
                     setDraft((prev) => ({ ...prev, temperature }))
@@ -2291,7 +2367,6 @@ export function App() {
                   activeTakeId={activeTake?.id ?? null}
                   hasPreviewAudio={Boolean(previewAudio)}
                   activePresetId={activePresetId}
-                  hasSavedPreset={Boolean(activePreset)}
                   proMode={proMode}
                   compareAId={compareAId}
                   compareBId={compareBId}

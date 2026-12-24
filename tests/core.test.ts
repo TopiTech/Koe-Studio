@@ -10,6 +10,7 @@ import {
   parseGeminiErrorResponse,
 } from '../server/gemini';
 import { LocalStore, StoreValidationError } from '../server/store';
+import { removeTempDirs } from './testHelpers';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import {
   buildGeminiTtsPayload,
@@ -467,9 +468,7 @@ describe('LocalStore', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    for (const dir of tempDirs.splice(0)) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    await removeTempDirs(tempDirs);
   });
 
   it('seeds starter presets and supports full CRUD + take audio persistence', async () => {

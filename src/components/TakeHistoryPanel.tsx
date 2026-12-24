@@ -17,7 +17,6 @@ interface TakeHistoryPanelProps {
   activeTakeId: string | null;
   hasPreviewAudio: boolean;
   activePresetId: string | null;
-  hasSavedPreset: boolean;
   proMode: boolean;
   compareAId: string | null;
   compareBId: string | null;
@@ -35,7 +34,6 @@ export function TakeHistoryPanel({
   activeTakeId,
   hasPreviewAudio,
   activePresetId,
-  hasSavedPreset,
   proMode,
   compareAId,
   compareBId,
@@ -83,6 +81,7 @@ export function TakeHistoryPanel({
               <button
                 type="button"
                 className={effectiveScope === 'all' ? 'active' : ''}
+                aria-pressed={effectiveScope === 'all'}
                 onClick={() => setScope('all')}
               >
                 すべて
@@ -90,6 +89,7 @@ export function TakeHistoryPanel({
               <button
                 type="button"
                 className={effectiveScope === 'preset' ? 'active' : ''}
+                aria-pressed={effectiveScope === 'preset'}
                 onClick={() => setScope('preset')}
               >
                 このプリセット
@@ -104,6 +104,7 @@ export function TakeHistoryPanel({
                 type="text"
                 className="text-input search-input compact"
                 placeholder="履歴を検索..."
+                aria-label="履歴を検索"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -126,6 +127,8 @@ export function TakeHistoryPanel({
                   className="take-main"
                   role="button"
                   tabIndex={0}
+                  aria-label={`${take.presetName} のテイクを再生`}
+                  aria-current={isSelected ? 'true' : undefined}
                   onClick={() => onPlayTake(take)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -234,7 +237,10 @@ export function TakeHistoryPanel({
                   >
                     <Download size={13} />
                   </a>
-                  {proMode && take.fingerprint && hasSavedPreset && (
+                  {proMode &&
+                    take.fingerprint &&
+                    activePresetId !== null &&
+                    take.presetId === activePresetId && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-icon"
@@ -251,7 +257,7 @@ export function TakeHistoryPanel({
                     className="btn btn-ghost btn-icon"
                     title="削除"
                     aria-label="このテイクを削除"
-                    disabled={deletingTakeId === take.id}
+                    disabled={deletingTakeId !== null}
                     onClick={() => onDeleteTake(take.id)}
                   >
                     <Trash2 size={13} />

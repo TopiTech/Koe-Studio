@@ -81,6 +81,8 @@ export function DatasetExportDialog({
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingRef = useRef(false);
+  const txtLoadSeqRef = useRef(0);
   const isMountedRef = useRef(true);
   const backdropMouseDownRef = useRef(false);
   const containerRef = useModalFocusTrap<HTMLDivElement>();
@@ -94,6 +96,7 @@ export function DatasetExportDialog({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && !submitting) {
         onClose();
       }
@@ -112,7 +115,7 @@ export function DatasetExportDialog({
     [corpusPreset, customText, appendCustom]
   );
 
-  const customVoiceWarning = useMemo(() => {
+  const customVoiceWarning = (() => {
     if (!preset.voiceName.startsWith('voice_')) return null;
     const match = customVoices.find((v) => v.id === preset.voiceName);
     if (!match?.expireTime) return null;
@@ -126,7 +129,7 @@ export function DatasetExportDialog({
       return `カスタムボイス「${match.displayName}」の有効期限まで24時間未満です（${match.expireTime}）。`;
     }
     return null;
-  }, [preset.voiceName, customVoices]);
+  })();
 
   const toggleFormat = (id: DatasetFormatId) => {
     setSelectedFormats((prev) =>
@@ -136,18 +139,23 @@ export function DatasetExportDialog({
 
   const handleLoadTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (file.size > MAX_CUSTOM_TXT_BYTES) {
       setError('テキストファイルが大きすぎます（上限 2MB）。');
-      e.target.value = '';
       return;
     }
+    const seq = ++txtLoadSeqRef.current;
     try {
       const text = await file.text();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== txtLoadSeqRef.current) return;
       const trimmedText = text.replace(/^\uFEFF/, '').trim();
       if (!trimmedText) {
         setError('テキストファイルが空です。');
+        return;
+      }
+      if (customText.length + trimmedText.length > MAX_CUSTOM_TXT_BYTES) {
+        setError('独自台本の合計サイズが上限（2MB）を超えました。');
         return;
       }
       setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${trimmedText}` : trimmedText));
@@ -156,11 +164,9 @@ export function DatasetExportDialog({
       }
       setError(null);
     } catch {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && seq === txtLoadSeqRef.current) {
         setError('テキストファイルの読み込みに失敗しました。');
       }
-    } finally {
-      e.target.value = '';
     }
   };
 
@@ -190,12 +196,15 @@ export function DatasetExportDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     if (selectedFormats.length === 0) {
+      submittingRef.current = false;
       setError('出力ツールを1つ以上選択してください。');
       return;
     }
     if (effectiveEntries.length === 0) {
+      submittingRef.current = false;
       setError('読み上げる台本が0件です。');
       return;
     }
@@ -236,6 +245,7 @@ export function DatasetExportDialog({
         setError(err instanceof Error ? err.message : 'ジョブの作成に失敗しました。');
       }
     } finally {
+      submittingRef.current = false;
       if (isMountedRef.current) {
         setSubmitting(false);
       }
@@ -285,6 +295,7 @@ export function DatasetExportDialog({
           </button>
         </div>
 
+        <fieldset className="export-form-fields" disabled={submitting}>
         <div className="modal-body">
           {customVoiceWarning && (
             <div className="warn-banner" style={{ marginBottom: 12 }}>
@@ -492,7 +503,7 @@ export function DatasetExportDialog({
                       className="text-input mono"
                       min={0}
                       max={60000}
-                      step={250}
+                      step={1}
                       value={minIntervalMs}
                       onChange={(e) => {
                         const raw = Number(e.target.value);
@@ -592,6 +603,7 @@ export function DatasetExportDialog({
 
           {error && <div className="error-banner">{error}</div>}
         </div>
+        </fieldset>
 
         <div className="modal-foot">
           <button type="button" className="btn" onClick={onClose} disabled={submitting}>

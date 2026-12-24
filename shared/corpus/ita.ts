@@ -490,30 +490,47 @@ export function isValidCorpusPresetId(value: string): value is CorpusPresetId {
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const MAX_CORPUS_ID_LENGTH = 64;
 
-function makeUniqueId(baseId: string, usedLowerIds: Set<string>): string {
+function makeUniqueId(
+  baseId: string,
+  usedLowerIds: Set<string>,
+  nextSuffixByBase: Map<string, number>
+): string {
   const lower = baseId.toLowerCase();
   if (!usedLowerIds.has(lower)) {
     usedLowerIds.add(lower);
     return baseId;
   }
-  let suffix = 2;
-  while (usedLowerIds.has(`${lower}_${suffix}`)) {
+  let suffix = nextSuffixByBase.get(lower) ?? 2;
+  while (true) {
+    const tag = `_${suffix}`;
+    const truncatedBase = baseId.slice(0, MAX_CORPUS_ID_LENGTH - tag.length);
+    const candidate = `${truncatedBase}${tag}`;
+    const candidateLower = candidate.toLowerCase();
+    if (!usedLowerIds.has(candidateLower)) {
+      usedLowerIds.add(candidateLower);
+      nextSuffixByBase.set(lower, suffix + 1);
+      return candidate;
+    }
     suffix += 1;
+    nextSuffixByBase.set(lower, suffix);
   }
-  const unique = `${baseId}_${suffix}`;
-  usedLowerIds.add(`${lower}_${suffix}`);
-  return unique;
 }
 
-export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): CorpusEntry[] {
+export function parseCustomCorpusLines(
+  raw: string,
+  existingIds?: Set<string>,
+  maxEntries?: number
+): CorpusEntry[] {
   const usedLowerIds = new Set<string>(
     existingIds ? [...existingIds].map((id) => id.toLowerCase()) : []
   );
+  const nextSuffixByBase = new Map<string, number>();
   const lines = raw.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const entries: CorpusEntry[] = [];
   let autoIndex = 1;
 
   for (const line of lines) {
+    if (maxEntries !== undefined && entries.length >= maxEntries) break;
     const trimmed = line.replace(/^\uFEFF/, '').trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
@@ -523,7 +540,7 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
     if (match) {
       id = match[1].trim().slice(0, MAX_CORPUS_ID_LENGTH);
       if (WINDOWS_RESERVED_NAME_RE.test(id)) {
-        id = `utt_${id}`;
+        id = `utt_${id}`.slice(0, MAX_CORPUS_ID_LENGTH);
       }
       text = match[2].trim();
     } else {
@@ -534,7 +551,7 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
 
     if (!text) continue;
     entries.push({
-      id: makeUniqueId(id, usedLowerIds),
+      id: makeUniqueId(id, usedLowerIds, nextSuffixByBase),
       subset: 'custom',
       text,
     });
@@ -546,7 +563,8 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
 export function resolveCorpusEntries(
   preset: CorpusPresetId,
   customText?: string,
-  appendCustom = false
+  appendCustom = false,
+  maxCustomEntries?: number
 ): CorpusEntry[] {
   let base: CorpusEntry[];
   switch (preset) {
@@ -563,14 +581,18 @@ export function resolveCorpusEntries(
       base = [...ITA_CORPUS];
       break;
     case 'custom':
-      return parseCustomCorpusLines(customText || '');
+      return parseCustomCorpusLines(customText || '', undefined, maxCustomEntries);
     default:
       base = [...ITA_CORPUS];
   }
 
   if (appendCustom && customText && customText.trim()) {
     const usedIds = new Set(base.map((e) => e.id));
-    const extras = parseCustomCorpusLines(customText, usedIds);
+    const extras = parseCustomCorpusLines(
+      customText,
+      usedIds,
+      maxCustomEntries !== undefined ? Math.max(0, maxCustomEntries - base.length) : undefined
+    );
     return [...base, ...extras];
   }
 

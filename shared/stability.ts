@@ -1,4 +1,4 @@
-import { EMOTION_OPTIONS } from './catalog';
+import { EMOTION_OPTIONS, ROLE_OPTIONS } from './catalog';
 import type {
   SpeakerMode,
   SpeakerSlot,
@@ -10,6 +10,31 @@ import type {
 export const MAX_STABILITY_CANDIDATES = 4;
 export const MAX_STABILITY_SEED = 0x7fffffff;
 export const FINGERPRINT_BAND_COUNT = 12;
+export const MAX_SPEAKER_LABEL_LENGTH = 32;
+
+/** Labels must fit the dialogue parser's prefix grammar (no colon, <=32 chars). */
+export function isSpeakerLabelValid(label: unknown): boolean {
+  if (typeof label !== 'string') return false;
+  const trimmed = label.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_SPEAKER_LABEL_LENGTH && !/[:：]/.test(trimmed);
+}
+
+export function sanitizeSpeakerLabel(label: unknown): string {
+  if (typeof label !== 'string') return '';
+  return label
+    .trim()
+    .replace(/[:：]/g, '')
+    .slice(0, MAX_SPEAKER_LABEL_LENGTH)
+    .trim();
+}
+
+export function resolveSpeakerName(slot: SpeakerSlot, fallbackIndex: number): string {
+  const label = typeof slot.label === 'string' ? slot.label.trim() : '';
+  if (isSpeakerLabelValid(label)) return label;
+  const id = typeof slot.id === 'string' ? slot.id.trim() : '';
+  if (isSpeakerLabelValid(id)) return id;
+  return `Speaker${fallbackIndex + 1}`;
+}
 
 /**
  * Default anti-variance configuration applied to every preset (including
@@ -162,10 +187,7 @@ export function stabilityIdentitySource(source: StabilitySeedSource): string {
     source.mode === 'multi' && Array.isArray(source.speakers) && source.speakers.length >= 2;
   const speakers = isMulti
     ? source.speakers.slice(0, 2).map((s, i) => ({
-        label:
-          canonicalizeText(s?.label) ||
-          canonicalizeText(s?.id) ||
-          `Speaker${i + 1}`,
+        label: resolveSpeakerName(s, i),
         voiceName: canonicalizeText(s?.voiceName),
         styleNote: canonicalizeText(s?.styleNote),
       }))
@@ -181,8 +203,10 @@ export function stabilityIdentitySource(source: StabilitySeedSource): string {
       energy: clampSliderValue(controls.energy, -2, 2),
       expressiveness: clampSliderValue(controls.expressiveness, -2, 2),
       intimacy: clampSliderValue(controls.intimacy, -1, 1),
-      emotions: canonicalEmotionIds(controls.emotions),
-      role: canonicalizeText(controls.role),
+      emotions: canonicalEmotionIds(controls.emotions).filter((id) =>
+        EMOTION_OPTIONS.some((opt) => opt.id === id)
+      ),
+      role: ROLE_OPTIONS.some((opt) => opt.id === controls.role) ? controls.role : '',
       accent: canonicalizeText(controls.accent),
       customStyle: canonicalizeText(controls.customStyle),
     },
@@ -290,20 +314,27 @@ export function isValidFingerprint(value: unknown): value is VoiceFingerprint {
   for (const field of numericFields) {
     const v = value[field];
     if (typeof v !== 'number' || !Number.isFinite(v)) return false;
-  }
-  const nonNegativeFields: Array<keyof VoiceFingerprint> = [
-    'durationSec',
-    'spectralCentroidHz',
-    'zcr',
-    'pitchMedianHz',
-    'pitchIqrSemitones',
-  ];
-  for (const field of nonNegativeFields) {
-    if ((value[field] as number) < 0) return false;
+    if (field === 'zcr' && (v < 0 || v > 1)) return false;
+    if (
+      (field === 'spectralCentroidHz' || field === 'pitchMedianHz') &&
+      (v < 0 || v > 96000)
+    ) {
+      return false;
+    }
+    if (
+      (field === 'durationSec' || field === 'pitchIqrSemitones') &&
+      v < 0
+    ) {
+      return false;
+    }
   }
   if (!Array.isArray(value.bandEnergies)) return false;
   if (value.bandEnergies.length !== FINGERPRINT_BAND_COUNT) return false;
-  return value.bandEnergies.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
+  if (!value.bandEnergies.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) {
+    return false;
+  }
+  const bandSum = value.bandEnergies.reduce((acc, n) => acc + n, 0);
+  return bandSum <= 1e-6 || Math.abs(bandSum - 1) <= 0.01;
 }
 
 /**
@@ -315,7 +346,7 @@ export function fingerprintDistance(
   a: VoiceFingerprint | null | undefined,
   b: VoiceFingerprint | null | undefined
 ): number {
-  if (!isValidFingerprint(a) || !isValidFingerprint(b)) return 0;
+  if (!isValidFingerprint(a) || !isValidFingerprint(b)) return 1;
 
   let aBandSum = 0;
   let bBandSum = 0;
@@ -385,10 +416,12 @@ export function selectStableCandidate(
     return { index: 0, reference: 'single', driftDistance: null, driftWarning: false };
   }
 
+  const roundDistance = (value: number): number => Number(value.toFixed(4));
+
   if (n === 1) {
     const first = valid[0];
     const anchorValid = isValidFingerprint(anchor) && first !== null;
-    const distance = anchorValid ? fingerprintDistance(first, anchor) : null;
+    const distance = anchorValid ? roundDistance(fingerprintDistance(first, anchor)) : null;
     return {
       index: 0,
       reference: anchorValid ? 'anchor' : 'single',
@@ -415,11 +448,12 @@ export function selectStableCandidate(
     if (missing === n) {
       return { index: 0, reference: 'single', driftDistance: null, driftWarning: false };
     }
+    const driftDistance = roundDistance(bestDistance);
     return {
       index: bestIndex,
       reference: 'anchor',
-      driftDistance: Number(bestDistance.toFixed(4)),
-      driftWarning: bestDistance > maxDrift,
+      driftDistance,
+      driftWarning: driftDistance > maxDrift,
     };
   }
 
@@ -455,7 +489,7 @@ export function selectStableCandidate(
   return {
     index: bestIndex,
     reference: 'medoid',
-    driftDistance: Number.isFinite(bestMean) ? Number(bestMean.toFixed(4)) : null,
+    driftDistance: Number.isFinite(bestMean) ? roundDistance(bestMean) : null,
     driftWarning: false,
   };
 }

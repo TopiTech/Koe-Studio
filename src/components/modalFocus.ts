@@ -1,12 +1,32 @@
 import { useEffect, useRef } from 'react';
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+let lastFocusedOutsideModal: HTMLElement | null = null;
+
+if (typeof document !== 'undefined') {
+  document.addEventListener(
+    'focusin',
+    (event) => {
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        target !== document.body &&
+        !target.closest('.modal-backdrop')
+      ) {
+        lastFocusedOutsideModal = target;
+      }
+    },
+    true
+  );
+}
 
 function isVisible(element: HTMLElement): boolean {
   // getClientRects is empty for display:none elements (e.g. hidden file inputs),
   // yet works for position:fixed containers unlike offsetParent checks.
-  return element.getClientRects().length > 0;
+  // :disabled also covers controls disabled by an ancestor <fieldset disabled>.
+  return !element.matches(':disabled') && element.getClientRects().length > 0;
 }
 
 /**
@@ -21,7 +41,13 @@ export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
     const container = containerRef.current;
     if (!container) return;
 
-    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const activeOnMount = document.activeElement;
+    const previouslyFocused =
+      activeOnMount instanceof HTMLElement &&
+      activeOnMount !== document.body &&
+      activeOnMount !== document.documentElement
+        ? activeOnMount
+        : lastFocusedOutsideModal;
 
     const focusables = (): HTMLElement[] =>
       Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isVisible);
@@ -57,7 +83,7 @@ export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
       const outside = !active || !container.contains(active);
 
       if (event.shiftKey) {
-        if (outside || active === first) {
+        if (outside || active === container || active === first) {
           event.preventDefault();
           last.focus();
         }
@@ -70,12 +96,12 @@ export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
-      if (
-        previouslyFocused &&
-        document.contains(previouslyFocused) &&
-        typeof previouslyFocused.focus === 'function'
-      ) {
-        previouslyFocused.focus();
+      const restore =
+        previouslyFocused && document.contains(previouslyFocused) && isVisible(previouslyFocused)
+          ? previouslyFocused
+          : document.querySelector<HTMLElement>('button:not(:disabled)');
+      if (restore && typeof restore.focus === 'function') {
+        restore.focus();
       }
     };
   }, []);

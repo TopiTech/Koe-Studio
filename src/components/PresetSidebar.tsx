@@ -99,6 +99,7 @@ export function PresetSidebar({
             type="text"
             className="text-input search-input"
             placeholder="名前・タグ・声で検索"
+            aria-label="プリセットを検索"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -109,6 +110,7 @@ export function PresetSidebar({
             <button
               type="button"
               className={`pill-tab ${filter === 'all' ? 'active' : ''}`}
+              aria-pressed={filter === 'all'}
               onClick={() => setFilter('all')}
             >
               すべて
@@ -116,6 +118,8 @@ export function PresetSidebar({
             <button
               type="button"
               className={`pill-tab ${filter === 'fav' ? 'active' : ''}`}
+              aria-pressed={filter === 'fav'}
+              aria-label="お気に入りのみ"
               onClick={() => setFilter('fav')}
             >
               ★
@@ -123,6 +127,7 @@ export function PresetSidebar({
             <button
               type="button"
               className={`pill-tab ${filter === 'multi' ? 'active' : ''}`}
+              aria-pressed={filter === 'multi'}
               onClick={() => setFilter('multi')}
             >
               対談

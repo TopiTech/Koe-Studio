@@ -24,7 +24,7 @@ import { computeDatasetProgress } from '../utils/studioHelpers';
 interface DatasetJobsPanelProps {
   jobs: DatasetJobSummary[];
   hasFfmpeg: boolean;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean>;
   onPlayUtterance: (
     jobId: string,
     jobName: string,
@@ -53,7 +53,7 @@ const FLAG_LABELS: Record<string, string> = {
 };
 
 function formatDuration(sec: number): string {
-  const s = Math.max(0, Math.round(sec));
+  const s = Number.isFinite(sec) ? Math.max(0, Math.round(sec)) : 0;
   const m = Math.floor(s / 60);
   const r = s % 60;
   return m > 0 ? `${m}分${String(r).padStart(2, '0')}秒` : `${r}秒`;
@@ -75,6 +75,7 @@ export function DatasetJobsPanel({
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
   const busySetRef = useRef(new Set<string>());
   const downloadingSetRef = useRef(new Set<string>());
+  const revokeTimersRef = useRef(new Set<number>());
   const isMountedRef = useRef(true);
   const detailsRef = useRef(details);
   detailsRef.current = details;
@@ -85,6 +86,10 @@ export function DatasetJobsPanel({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      for (const id of revokeTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      revokeTimersRef.current.clear();
     };
   }, []);
 
@@ -109,7 +114,10 @@ export function DatasetJobsPanel({
   const hasExpandedJob = Boolean(expandedJob);
 
   useEffect(() => {
-    if (!expandedId) return;
+    if (!expandedId) {
+      setLoadingDetail(null);
+      return;
+    }
     if (!hasExpandedJob) {
       setExpandedId(null);
       return;
@@ -165,8 +173,8 @@ export function DatasetJobsPanel({
           return next;
         });
       }
-      await onRefresh();
-      if (isMountedRef.current) {
+      const refreshed = await onRefresh();
+      if (isMountedRef.current && refreshed) {
         onToast(successMsg);
       }
     } catch (err) {
@@ -255,14 +263,22 @@ export function DatasetJobsPanel({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      const timerId = window.setTimeout(() => {
+        revokeTimersRef.current.delete(timerId);
+        URL.revokeObjectURL(objectUrl);
+      }, 1000);
+      revokeTimersRef.current.add(timerId);
       if (isMountedRef.current) {
         onToast(`データセット ZIP（${filename}）をダウンロードしました`);
       }
     } catch (err) {
       if (!isMountedRef.current) return;
       if (err instanceof Error && err.name === 'AbortError') {
-        onError('ZIPダウンロードがタイムアウトしました。時間をおいて再試行してください。');
+        onError(
+          controller.signal.aborted
+            ? 'ZIPダウンロードがタイムアウトしました。時間をおいて再試行してください。'
+            : 'ZIPダウンロードが中断されました。'
+        );
       } else {
         onError(err instanceof Error ? err.message : 'ZIPダウンロードに失敗しました');
       }
@@ -313,7 +329,14 @@ export function DatasetJobsPanel({
               </span>
             </div>
 
-            <div className="progress-track" aria-label="生成進捗">
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label="生成進捗"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={processedPct}
+            >
               <div
                 className={`progress-fill status-${job.status}`}
                 style={{ width: `${processedPct}%` }}
@@ -441,6 +464,8 @@ export function DatasetJobsPanel({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-expanded={isExpanded}
+                aria-controls={`dataset-job-detail-${job.id}`}
                 onClick={() => toggleExpand(job.id)}
               >
                 {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -505,7 +530,7 @@ export function DatasetJobsPanel({
             )}
 
             {isExpanded && (
-              <div className="utterance-drawer">
+              <div className="utterance-drawer" id={`dataset-job-detail-${job.id}`}>
                 {loadingDetail === job.id && !detail ? (
                   <div className="section-hint">読み込み中...</div>
                 ) : detail ? (

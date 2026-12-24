@@ -15,14 +15,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     message: '',
   };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error.message || '予期しない画面エラーが発生しました。',
+      message:
+        error instanceof Error && error.message
+          ? error.message
+          : '予期しない画面エラーが発生しました。',
     };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
+  componentDidCatch(error: unknown, info: ErrorInfo): void {
     console.error('UI ErrorBoundary caught an error:', error, info.componentStack);
   }
 
@@ -50,7 +53,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             }}
           >
             <h1 style={{ margin: '0 0 8px', fontSize: 16 }}>画面の表示中にエラーが発生しました</h1>
-            <p style={{ margin: '0 0 14px', fontSize: 13, color: 'var(--ink-secondary)' }}>
+            <p
+              role="alert"
+              style={{ margin: '0 0 14px', fontSize: 13, color: 'var(--ink-secondary)' }}
+            >
               {this.state.message}
             </p>
             <button

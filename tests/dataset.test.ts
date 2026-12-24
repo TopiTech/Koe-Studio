@@ -20,6 +20,7 @@ import { createApp } from '../server/index';
 import { LocalStore } from '../server/store';
 import { createVoiceStabilizer } from '../server/ttsService';
 import { createZipBuffer } from '../server/zip';
+import { removeTempDirs } from './testHelpers';
 import {
   ITA_CORPUS,
   ITA_EMOTION_CORPUS,
@@ -449,9 +450,7 @@ describe('zip writer', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    for (const d of tempDirs.splice(0)) {
-      await fs.rm(d, { recursive: true, force: true });
-    }
+    await removeTempDirs(tempDirs);
   });
 
   it('creates a valid ZIP readable by Expand-Archive with UTF-8 names and exact bytes', async () => {
@@ -522,9 +521,7 @@ describe('DatasetJobManager', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    for (const d of tempDirs.splice(0)) {
-      await fs.rm(d, { recursive: true, force: true });
-    }
+    await removeTempDirs(tempDirs);
   });
 
   it('retries RPM 429 and completes', async () => {
@@ -1274,9 +1271,7 @@ describe('API integration (/api/datasets)', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    for (const d of tempDirs.splice(0)) {
-      await fs.rm(d, { recursive: true, force: true });
-    }
+    await removeTempDirs(tempDirs);
   });
 
   it('rejects multi-speaker presets, prevents path traversal, and streams full 5-tool ZIP', async () => {

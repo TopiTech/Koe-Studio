@@ -8,6 +8,8 @@ const MAX_F0_HZ = 400;
 const MIN_VOICED_CORRELATION = 0.5;
 const MIN_CENTROID_HZ = 80;
 const MAX_PITCH_FRAMES = 80;
+const MAX_ANALYZED_SPECTRAL_FRAMES = 240;
+const PITCH_ANALYSIS_RATE = 24000;
 
 /** In-place iterative radix-2 Cooley-Tukey FFT. Length must be a power of two. */
 function fft(re: Float64Array, im: Float64Array): void {
@@ -67,7 +69,7 @@ function quantile(sorted: number[], q: number): number {
 }
 
 function toDb(value: number): number {
-  if (value <= 0) return -96;
+  if (!Number.isFinite(value) || value <= 0) return -96;
   return Number((20 * Math.log10(value)).toFixed(2));
 }
 
@@ -148,7 +150,15 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
   const re = new Float64Array(fftSize);
   const im = new Float64Array(fftSize);
   let analyzedFrames = 0;
-  for (let offset = activeStart; offset + fftSize <= activeEnd; offset += hop) {
+  const maxSpectralOffset = activeEnd - fftSize;
+  const spectralStride =
+    maxSpectralOffset > hop
+      ? Math.max(
+          hop,
+          Math.floor(maxSpectralOffset / Math.max(1, MAX_ANALYZED_SPECTRAL_FRAMES - 1))
+        )
+      : hop;
+  for (let offset = activeStart; offset <= maxSpectralOffset; offset += spectralStride) {
     let frameSumSq = 0;
     for (let i = 0; i < fftSize; i++) {
       const s = mono[offset + i];
@@ -215,25 +225,29 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
       : new Array<number>(FINGERPRINT_BAND_COUNT).fill(0);
   const spectralCentroidHz = totalPower > 0 ? Number((weightedHz / totalPower).toFixed(1)) : 0;
 
-  // Pitch (autocorrelation on evenly spaced frames, scaled to preserve window duration >= 32ms)
-  const pitchWindow = Math.max(768, Math.round(sampleRate * 0.032));
-  const lagMin = Math.max(1, Math.floor(sampleRate / MAX_F0_HZ));
-  const lagMax = Math.min(pitchWindow - 2, Math.ceil(sampleRate / MIN_F0_HZ));
+  // Pitch (autocorrelation on evenly spaced frames; decimate high-rate audio to
+  // bound CPU cost while preserving the >=32ms analysis window)
+  const decimation = Math.max(1, Math.round(sampleRate / PITCH_ANALYSIS_RATE));
+  const pitchRate = sampleRate / decimation;
+  const pitchWindow = Math.max(768, Math.round(pitchRate * 0.032));
+  const lagMin = Math.max(1, Math.floor(pitchRate / MAX_F0_HZ));
+  const lagMax = Math.min(pitchWindow - 2, Math.ceil(pitchRate / MIN_F0_HZ));
   const pitchSamples: number[] = [];
-  if (activeLen >= pitchWindow) {
-    const usable = activeLen - pitchWindow;
+  const requiredSamples = pitchWindow * decimation;
+  if (activeLen >= requiredSamples) {
+    const usable = activeLen - requiredSamples;
     const stride = Math.max(
-      Math.floor(pitchWindow / 2),
+      Math.floor(requiredSamples / 2),
       Math.floor(usable / Math.max(1, MAX_PITCH_FRAMES - 1)) || 1
     );
-    for (let offset = activeStart; offset + pitchWindow <= activeEnd; offset += stride) {
-      let frameSumSq = 0;
+    for (let offset = activeStart; offset + requiredSamples <= activeEnd; offset += stride) {
       let mean = 0;
-      for (let i = 0; i < pitchWindow; i++) mean += mono[offset + i];
+      for (let i = 0; i < pitchWindow; i++) mean += mono[offset + i * decimation];
       mean /= pitchWindow;
       const frame = new Float64Array(pitchWindow);
+      let frameSumSq = 0;
       for (let i = 0; i < pitchWindow; i++) {
-        const v = mono[offset + i] - mean;
+        const v = mono[offset + i * decimation] - mean;
         frame[i] = v;
         frameSumSq += v * v;
       }
@@ -244,17 +258,20 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
       let bestCorr = 0;
       for (let lag = lagMin; lag <= lagMax; lag++) {
         let corr = 0;
+        let overlapEnergy = 0;
         for (let i = 0; i + lag < pitchWindow; i++) {
           corr += frame[i] * frame[i + lag];
+          overlapEnergy += frame[i] * frame[i];
         }
-        const norm = corr / frameSumSq;
+        const denominator = Math.sqrt(frameSumSq * Math.max(1e-9, overlapEnergy));
+        const norm = corr / denominator;
         if (norm > bestCorr) {
           bestCorr = norm;
           bestLag = lag;
         }
       }
       if (bestLag > 0 && bestCorr >= MIN_VOICED_CORRELATION) {
-        const f0 = sampleRate / bestLag;
+        const f0 = pitchRate / bestLag;
         if (f0 >= MIN_F0_HZ && f0 <= MAX_F0_HZ) {
           pitchSamples.push(f0);
         }

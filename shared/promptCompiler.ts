@@ -1,5 +1,20 @@
 import { EMOTION_OPTIONS, ROLE_OPTIONS } from './catalog';
-import { canonicalEmotionIds, canonicalizeText, resolveStabilityRuntime } from './stability';
+import {
+  canonicalEmotionIds,
+  canonicalizeText,
+  isSpeakerLabelValid,
+  MAX_SPEAKER_LABEL_LENGTH,
+  resolveSpeakerName,
+  resolveStabilityRuntime,
+  sanitizeSpeakerLabel,
+} from './stability';
+
+export {
+  isSpeakerLabelValid,
+  MAX_SPEAKER_LABEL_LENGTH,
+  resolveSpeakerName,
+  sanitizeSpeakerLabel,
+};
 import type { SpeakerMode, SpeakerSlot, StabilitySettings, VoiceControls } from './types';
 
 const PACE_MAP: Record<number, string> = {
@@ -108,14 +123,6 @@ export interface ParsedDialogueLine {
   text: string;
 }
 
-export function resolveSpeakerName(slot: SpeakerSlot, fallbackIndex: number): string {
-  const label = typeof slot.label === 'string' ? slot.label.trim() : '';
-  if (label) return label;
-  const id = typeof slot.id === 'string' ? slot.id.trim() : '';
-  if (id) return id;
-  return `Speaker${fallbackIndex + 1}`;
-}
-
 /**
  * Parses multi-speaker script lines formatted as "Speaker: dialogue text" (supports both : and ：).
  * When speakers are configured, only lines matching a configured speaker label switch turns;
@@ -123,11 +130,14 @@ export function resolveSpeakerName(slot: SpeakerSlot, fallbackIndex: number): st
  * Continuation lines without a speaker prefix attach to the previous speaker (or first speaker).
  */
 export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): ParsedDialogueLine[] {
-  const validLabels = speakers.map((s, i) => resolveSpeakerName(s, i));
+  const validLabels = (Array.isArray(speakers) ? speakers : []).map((s, i) =>
+    resolveSpeakerName(s, i)
+  );
   const fallbackSpeaker = validLabels[0] || 'Speaker1';
   const hasConfiguredSpeakers = validLabels.length > 0;
   const lines = script
-    .split(/\r?\n/)
+    .replace(/^\uFEFF/, '')
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 

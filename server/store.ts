@@ -7,6 +7,7 @@ import {
   canonicalEmotionIds,
   cloneStability,
   isValidFingerprint,
+  sanitizeSpeakerLabel,
   sanitizeStability,
 } from '../shared/stability';
 import type {
@@ -37,8 +38,17 @@ const DEFAULT_SAMPLE_TEXT = 'こんにちは。声のプリセットをテスト
 const MAX_TAKES = 50;
 const MAX_CUSTOM_TUNINGS = 50;
 const MAX_TUNING_NAME_LENGTH = 80;
+const MAX_PRESETS = 500;
+const MAX_NAME_LENGTH = 120;
+const MAX_DESCRIPTION_LENGTH = 2000;
+const MAX_TAG_LENGTH = 40;
+const MAX_TAGS = 20;
+const MAX_TEXT_FIELD_LENGTH = 8000;
+const MAX_SAMPLE_TEXT_LENGTH = 100000;
+const ISO_UTC_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const PRESET_ID_UNSAFE_RE = /[/\\\x00-\x1f\x7f]/;
-const TAKE_AUDIO_URL_RE = /^\/api\/audio\/[a-zA-Z0-9_-]+\.wav$/;
 const TAKE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 export class StoreValidationError extends Error {
@@ -72,10 +82,17 @@ function sanitizePresetId(rawId: unknown, existingIds: Set<string>): string {
 }
 
 function sanitizeIsoTimestamp(value: unknown, fallback: string): string {
-  if (typeof value === 'string' && value.trim() && !Number.isNaN(Date.parse(value))) {
-    return value;
+  if (typeof value === 'string' && ISO_UTC_RE.test(value)) {
+    const ms = Date.parse(value);
+    if (!Number.isNaN(ms)) {
+      return new Date(ms).toISOString();
+    }
   }
   return fallback;
+}
+
+function sanitizeBoundedText(value: unknown, maxLength: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
 function sanitizeTemperature(value: unknown, fallback: number): number {
@@ -89,8 +106,9 @@ function sanitizeTags(value: unknown, fallback: string[]): string[] {
   if (!Array.isArray(value)) return [...fallback];
   return value
     .filter((tag): tag is string => typeof tag === 'string')
-    .map((tag) => tag.trim())
-    .filter(Boolean);
+    .map((tag) => tag.trim().slice(0, MAX_TAG_LENGTH))
+    .filter(Boolean)
+    .slice(0, MAX_TAGS);
 }
 
 function sanitizeSpeakers(value: unknown, fallback: SpeakerSlot[]): SpeakerSlot[] {
@@ -105,14 +123,16 @@ function sanitizeSpeakers(value: unknown, fallback: SpeakerSlot[]): SpeakerSlot[
       result.push({ ...fb });
       continue;
     }
+    const label = sanitizeSpeakerLabel(raw.label);
+    const id = sanitizeSpeakerLabel(raw.id);
     result.push({
-      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fb.id,
-      label: typeof raw.label === 'string' ? raw.label : fb.label,
+      id: id || fb.id,
+      label,
       voiceName:
         typeof raw.voiceName === 'string' && raw.voiceName.trim()
-          ? raw.voiceName.trim()
+          ? sanitizeBoundedText(raw.voiceName, MAX_NAME_LENGTH)
           : fb.voiceName,
-      styleNote: typeof raw.styleNote === 'string' ? raw.styleNote : fb.styleNote,
+      styleNote: sanitizeBoundedText(raw.styleNote, MAX_TEXT_FIELD_LENGTH),
     });
   }
   return result;
@@ -146,9 +166,9 @@ function sanitizeControls(value: unknown, base: VoiceControls): VoiceControls {
         ? clampSlider(value.intimacy, -1, 1)
         : clampSlider(base.intimacy, -1, 1),
     emotions,
-    role: typeof value.role === 'string' ? value.role : base.role,
-    accent: typeof value.accent === 'string' ? value.accent : base.accent,
-    customStyle: typeof value.customStyle === 'string' ? value.customStyle : base.customStyle,
+    role: sanitizeBoundedText(value.role, MAX_NAME_LENGTH) || base.role,
+    accent: sanitizeBoundedText(value.accent, MAX_TEXT_FIELD_LENGTH),
+    customStyle: sanitizeBoundedText(value.customStyle, MAX_TEXT_FIELD_LENGTH),
   };
 }
 
@@ -175,16 +195,7 @@ function sanitizeCustomTunings(
     if (result.length >= MAX_CUSTOM_TUNINGS) break;
     if (!isPlainObject(raw)) continue;
 
-    let id =
-      typeof raw.id === 'string' &&
-      raw.id.trim().length > 0 &&
-      raw.id.trim().length <= 80 &&
-      !PRESET_ID_UNSAFE_RE.test(raw.id.trim()) &&
-      raw.id.trim() !== '.' &&
-      raw.id.trim() !== '..' &&
-      !raw.id.trim().includes('..')
-        ? raw.id.trim()
-        : '';
+    let id = isValidSafeId(raw.id) ? raw.id.trim() : '';
     if (!id || seenIds.has(id)) {
       do {
         id = `tuning-${crypto.randomUUID().slice(0, 8)}`;
@@ -210,14 +221,14 @@ function sanitizeCustomTunings(
       profile.useManualStyleOverride = raw.useManualStyleOverride;
     }
     if (typeof raw.manualStyleOverride === 'string') {
-      profile.manualStyleOverride = raw.manualStyleOverride;
+      profile.manualStyleOverride = raw.manualStyleOverride.slice(0, MAX_TEXT_FIELD_LENGTH);
     }
     result.push(profile);
   }
   return result;
 }
 
-function buildPresetFromInput(
+function sanitizePresetFields(
   input: Record<string, unknown>,
   id: string,
   defaultName: string,
@@ -226,28 +237,25 @@ function buildPresetFromInput(
 ): VoicePreset {
   return {
     id,
-    name:
-      typeof input.name === 'string' && input.name.trim() ? input.name.trim() : defaultName,
-    description: typeof input.description === 'string' ? input.description.trim() : '',
+    name: sanitizeBoundedText(input.name, MAX_NAME_LENGTH) || defaultName,
+    description: sanitizeBoundedText(input.description, MAX_DESCRIPTION_LENGTH),
     tags: sanitizeTags(input.tags, []),
     favorite: Boolean(input.favorite),
-    model:
-      typeof input.model === 'string' && input.model.trim() ? input.model.trim() : DEFAULT_MODEL,
+    model: sanitizeBoundedText(input.model, MAX_NAME_LENGTH) || DEFAULT_MODEL,
     mode: input.mode === 'multi' ? 'multi' : 'single',
-    voiceName:
-      typeof input.voiceName === 'string' && input.voiceName.trim()
-        ? input.voiceName.trim()
-        : DEFAULT_VOICE,
+    voiceName: sanitizeBoundedText(input.voiceName, MAX_NAME_LENGTH) || DEFAULT_VOICE,
     speakers: sanitizeSpeakers(input.speakers, DEFAULT_SPEAKERS),
     temperature: sanitizeTemperature(input.temperature, 0.7),
     useTemperature: input.useTemperature !== false,
     controls: sanitizeControls(input.controls, DEFAULT_CONTROLS),
     useManualStyleOverride: Boolean(input.useManualStyleOverride),
     manualStyleOverride:
-      typeof input.manualStyleOverride === 'string' ? input.manualStyleOverride : '',
+      typeof input.manualStyleOverride === 'string'
+        ? input.manualStyleOverride.slice(0, MAX_TEXT_FIELD_LENGTH)
+        : '',
     sampleText:
-      typeof input.sampleText === 'string' && input.sampleText.length > 0
-        ? input.sampleText
+      typeof input.sampleText === 'string'
+        ? input.sampleText.slice(0, MAX_SAMPLE_TEXT_LENGTH)
         : DEFAULT_SAMPLE_TEXT,
     stability: sanitizeStability(input.stability),
     customTunings: sanitizeCustomTunings(input.customTunings, []),
@@ -259,44 +267,12 @@ function buildPresetFromInput(
 /** Ensures presets loaded from disk (including legacy files) expose full, valid fields. */
 function normalizeStoredPreset(raw: Record<string, unknown>): VoicePreset {
   const now = new Date().toISOString();
-  const id =
-    typeof raw.id === 'string' &&
-    raw.id.trim().length > 0 &&
-    raw.id.trim().length <= 80 &&
-    !PRESET_ID_UNSAFE_RE.test(raw.id.trim()) &&
-    raw.id.trim() !== '.' &&
-    raw.id.trim() !== '..' &&
-    !raw.id.trim().includes('..')
-      ? raw.id.trim()
-      : `preset-${crypto.randomUUID().slice(0, 8)}`;
+  const id = isValidSafeId(raw.id)
+    ? raw.id.trim()
+    : `preset-${crypto.randomUUID().slice(0, 8)}`;
   const createdAt = sanitizeIsoTimestamp(raw.createdAt, now);
   const updatedAt = sanitizeIsoTimestamp(raw.updatedAt, createdAt);
-  return {
-    id,
-    name:
-      typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '保存済みプリセット',
-    description: typeof raw.description === 'string' ? raw.description.trim() : '',
-    tags: sanitizeTags(raw.tags, []),
-    favorite: Boolean(raw.favorite),
-    model:
-      typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL,
-    mode: raw.mode === 'multi' ? 'multi' : 'single',
-    voiceName:
-      typeof raw.voiceName === 'string' && raw.voiceName.trim()
-        ? raw.voiceName.trim()
-        : DEFAULT_VOICE,
-    speakers: sanitizeSpeakers(raw.speakers, DEFAULT_SPEAKERS),
-    temperature: sanitizeTemperature(raw.temperature, 0.7),
-    useTemperature: raw.useTemperature !== false,
-    controls: sanitizeControls(raw.controls, DEFAULT_CONTROLS),
-    useManualStyleOverride: Boolean(raw.useManualStyleOverride),
-    manualStyleOverride: typeof raw.manualStyleOverride === 'string' ? raw.manualStyleOverride : '',
-    sampleText: typeof raw.sampleText === 'string' ? raw.sampleText : DEFAULT_SAMPLE_TEXT,
-    stability: sanitizeStability(raw.stability),
-    customTunings: sanitizeCustomTunings(raw.customTunings, []),
-    createdAt,
-    updatedAt,
-  };
+  return sanitizePresetFields(raw, id, '保存済みプリセット', createdAt, updatedAt);
 }
 
 function sanitizeTakeStabilitySummary(value: unknown): TakeStabilitySummary | null {
@@ -328,6 +304,7 @@ function normalizeStoredTake(item: unknown): TakeRecord | null {
     typeof item.id !== 'string' ||
     !TAKE_ID_RE.test(item.id) ||
     typeof item.createdAt !== 'string' ||
+    !ISO_UTC_RE.test(item.createdAt) ||
     Number.isNaN(Date.parse(item.createdAt)) ||
     typeof item.presetName !== 'string' ||
     typeof item.model !== 'string' ||
@@ -337,8 +314,7 @@ function normalizeStoredTake(item: unknown): TakeRecord | null {
       (typeof item.temperature !== 'number' || !Number.isFinite(item.temperature))) ||
     typeof item.script !== 'string' ||
     typeof item.compiledStyle !== 'string' ||
-    typeof item.audioUrl !== 'string' ||
-    !TAKE_AUDIO_URL_RE.test(item.audioUrl) ||
+    item.audioUrl !== `/api/audio/${item.id}.wav` ||
     typeof item.byteLength !== 'number' ||
     !Number.isFinite(item.byteLength) ||
     item.byteLength < 0 ||
@@ -368,7 +344,7 @@ function normalizeStoredTake(item: unknown): TakeRecord | null {
 
   return {
     id: item.id,
-    createdAt: item.createdAt,
+    createdAt: new Date(item.createdAt).toISOString(),
     presetId: typeof item.presetId === 'string' ? item.presetId : null,
     presetName: item.presetName,
     model: item.model,
@@ -420,21 +396,70 @@ export class LocalStore {
       cleanupOrphanedTempFiles(this.dataDir),
       cleanupOrphanedTempFiles(this.audioDir),
     ]);
-    try {
-      await fs.access(this.presetsPath);
-    } catch {
-      const starters = createStarterPresets();
-      await writeJsonAtomic(this.presetsPath, starters);
+    if (!(await this.fileExists(this.presetsPath))) {
+      await writeJsonAtomic(this.presetsPath, createStarterPresets());
     }
-    try {
-      await fs.access(this.historyPath);
-    } catch {
+    if (!(await this.fileExists(this.historyPath))) {
       await writeJsonAtomic(this.historyPath, []);
+    }
+    await this.cleanupOrphanedWavFiles();
+  }
+
+  private async fileExists(filePath: string): Promise<boolean> {
+    try {
+      await fs.access(filePath);
+      return true;
+    } catch (err) {
+      if (getErrnoCode(err) === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  private async cleanupOrphanedWavFiles(): Promise<void> {
+    let historyRaw: string;
+    try {
+      historyRaw = await fs.readFile(this.historyPath, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(historyRaw);
+    } catch {
+      // readTakesUnlocked quarantines corrupt history; defer cleanup until then.
+      return;
+    }
+    if (!Array.isArray(parsed)) return;
+    const referenced = new Set(
+      parsed
+        .filter((item): item is Record<string, unknown> => isPlainObject(item))
+        .map((item) =>
+          typeof item.id === 'string' && TAKE_ID_RE.test(item.id) ? `${item.id}.wav` : ''
+        )
+        .filter(Boolean)
+    );
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.audioDir);
+    } catch {
+      return;
+    }
+    const cutoff = Date.now() - 5000;
+    for (const name of entries) {
+      if (!/^[a-zA-Z0-9_-]+\.wav$/.test(name) || referenced.has(name)) continue;
+      const fullPath = this.resolveAudioPath(name);
+      if (!fullPath) continue;
+      try {
+        const stat = await fs.stat(fullPath);
+        if (stat.mtimeMs < cutoff) await fs.unlink(fullPath);
+      } catch {
+        // Ignore locked or concurrently removed files.
+      }
     }
   }
 
   async flush(): Promise<void> {
-    await Promise.allSettled([this.presetsQueue, this.historyQueue]);
+    await Promise.allSettled([this.initPromise, this.presetsQueue, this.historyQueue]);
   }
 
   private runWithPresetsLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -481,28 +506,30 @@ export class LocalStore {
       await writeJsonAtomic(this.presetsPath, starters);
       return starters;
     }
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      const backup = await quarantineCorruptFile(this.presetsPath);
+      console.error(
+        `Corrupted presets.json (non-array root) detected; backed up to ${backup ?? '(failed)'} and restored starter presets.`
+      );
+      const starters = createStarterPresets();
+      await writeJsonAtomic(this.presetsPath, starters);
+      return starters;
+    }
     const seenIds = new Set<string>();
     const normalized: VoicePreset[] = [];
-    let dirty = false;
     for (const entry of parsed) {
-      if (!isPlainObject(entry)) {
-        dirty = true;
-        continue;
-      }
-      const hadValidId = isValidSafeId(entry.id);
+      if (!isPlainObject(entry)) continue;
       const preset = normalizeStoredPreset(entry);
-      if (!hadValidId) {
-        dirty = true;
-      }
       if (seenIds.has(preset.id)) {
         preset.id = sanitizePresetId(null, seenIds);
-        dirty = true;
       }
       seenIds.add(preset.id);
       normalized.push(preset);
     }
-    if (dirty) {
+    if (normalized.length > MAX_PRESETS) {
+      normalized.length = MAX_PRESETS;
+    }
+    if (JSON.stringify(normalized) !== JSON.stringify(parsed)) {
       await writeJsonAtomic(this.presetsPath, normalized);
     }
     return normalized;
@@ -531,23 +558,27 @@ export class LocalStore {
       await writeJsonAtomic(this.historyPath, []);
       return [];
     }
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      const backup = await quarantineCorruptFile(this.historyPath);
+      console.error(
+        `Corrupted history.json (non-array root) detected; backed up to ${backup ?? '(failed)'} and reset history.`
+      );
+      await writeJsonAtomic(this.historyPath, []);
+      return [];
+    }
     const seenIds = new Set<string>();
     const normalized: TakeRecord[] = [];
-    let dirty = false;
     for (const item of parsed) {
       const take = normalizeStoredTake(item);
-      if (!take || seenIds.has(take.id)) {
-        dirty = true;
-        continue;
-      }
+      if (!take || seenIds.has(take.id)) continue;
       seenIds.add(take.id);
       normalized.push(take);
     }
-    if (dirty) {
-      await writeJsonAtomic(this.historyPath, normalized);
+    const trimmed = normalized.slice(0, MAX_TAKES);
+    if (JSON.stringify(trimmed) !== JSON.stringify(parsed)) {
+      await writeJsonAtomic(this.historyPath, trimmed);
     }
-    return normalized;
+    return trimmed;
   }
 
   async listPresets(): Promise<VoicePreset[]> {
@@ -560,11 +591,14 @@ export class LocalStore {
     }
     return this.runWithPresetsLock(async () => {
       const presets = await this.readPresetsUnlocked();
+      if (presets.length >= MAX_PRESETS) {
+        throw new StoreValidationError(`プリセット件数の上限（${MAX_PRESETS}件）に達しました。`);
+      }
       const existingIds = new Set(presets.map((p) => p.id));
       const now = new Date().toISOString();
       const id = sanitizePresetId(input.id, existingIds);
 
-      const preset = buildPresetFromInput(input, id, '新しい声プリセット', now, now);
+      const preset = sanitizePresetFields(input, id, '新しい声プリセット', now, now);
       presets.unshift(preset);
       await writeJsonAtomic(this.presetsPath, presets);
       return preset;
@@ -659,8 +693,13 @@ export class LocalStore {
 
   async importPresets(incoming: unknown[], replace = false): Promise<VoicePreset[]> {
     return this.runWithPresetsLock(async () => {
-      const existing = replace ? [] : await this.readPresetsUnlocked();
-      const existingIds = new Set(existing.map((p) => p.id));
+      // Always read first so a corrupted file is quarantined instead of overwritten.
+      const stored = await this.readPresetsUnlocked();
+      if (replace && incoming.length > MAX_PRESETS) {
+        throw new StoreValidationError(`インポート件数の上限（${MAX_PRESETS}件）を超えています。`);
+      }
+      const existing = replace ? [] : stored;
+      const existingIds = new Set(replace ? [] : existing.map((p) => p.id));
       const now = new Date().toISOString();
 
       const imported: VoicePreset[] = [];
@@ -673,11 +712,11 @@ export class LocalStore {
 
         const createdAt = sanitizeIsoTimestamp(item.createdAt, now);
         imported.push(
-          buildPresetFromInput(item, id, 'インポート済みプリセット', createdAt, now)
+          sanitizePresetFields(item, id, 'インポート済みプリセット', createdAt, now)
         );
       }
 
-      const merged = [...imported, ...existing];
+      const merged = [...imported, ...existing].slice(0, MAX_PRESETS);
       await writeJsonAtomic(this.presetsPath, merged);
       return merged;
     });
@@ -706,7 +745,13 @@ export class LocalStore {
         byteLength: wavBuffer.length,
       };
 
-      const takes = await this.readTakesUnlocked();
+      let takes: TakeRecord[];
+      try {
+        takes = await this.readTakesUnlocked();
+      } catch (err) {
+        await this.unlinkAudioFile(wavPath);
+        throw err;
+      }
       takes.unshift(take);
       // Keep up to MAX_TAKES recent takes; prune older audio files only AFTER history.json persists
       const kept = takes.slice(0, MAX_TAKES);
@@ -715,14 +760,14 @@ export class LocalStore {
       try {
         await writeJsonAtomic(this.historyPath, kept);
       } catch (err) {
-        await fs.unlink(wavPath).catch(() => undefined);
+        await this.unlinkAudioFile(wavPath);
         throw err;
       }
 
       for (const old of pruned) {
         const safePath = this.resolveAudioPath(path.basename(old.audioUrl));
         if (safePath) {
-          await fs.unlink(safePath).catch(() => undefined);
+          await this.unlinkAudioFile(safePath);
         }
       }
       return take;
@@ -738,15 +783,29 @@ export class LocalStore {
       await writeJsonAtomic(this.historyPath, next);
       const safePath = this.resolveAudioPath(path.basename(target.audioUrl));
       if (safePath) {
-        await fs.unlink(safePath).catch(() => undefined);
+        await this.unlinkAudioFile(safePath);
       }
       return true;
     });
   }
 
+  private async unlinkAudioFile(filePath: string): Promise<void> {
+    try {
+      await fs.unlink(filePath);
+    } catch (err) {
+      if (getErrnoCode(err) !== 'ENOENT') {
+        console.warn(`Failed to remove audio file ${filePath}; it will be retried on startup.`, err);
+      }
+    }
+  }
+
   resolveAudioPath(filename: string): string | null {
-    // Strictly allow only safe take-*.wav filenames
+    // Strictly allow only safe take-*.wav filenames, excluding Win32 device names.
     if (!/^[a-zA-Z0-9_-]+\.wav$/.test(filename)) {
+      return null;
+    }
+    const stem = filename.slice(0, -4).split('.')[0];
+    if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
       return null;
     }
     return path.join(this.audioDir, filename);

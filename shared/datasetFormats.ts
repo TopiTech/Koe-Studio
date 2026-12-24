@@ -1,4 +1,4 @@
-import { resolveStabilityRuntime } from './stability';
+import { resolveStabilityRuntime, sanitizeStability } from './stability';
 import type {
   DatasetFormatId,
   DatasetJobDetail,
@@ -180,7 +180,7 @@ export function buildTranscriptsJsonl(utterances: DatasetUtterance[]): string {
       peakDb: u.peakDb ?? null,
       clippingRatio: u.clippingRatio ?? null,
       flags: u.flags,
-    })
+    }).replace(/\u2028|\u2029/g, (ch) => (ch === '\u2028' ? '\\u2028' : '\\u2029'))
   );
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
@@ -255,15 +255,13 @@ export function buildDatasetReadme(
   const rvcRate = sampleRates?.rvcSampleRate ?? job.options.rvcSampleRate;
   const tempOverride = job.options.temperatureOverride;
   const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
-  const baseStability = job.preset.stability;
-  const effectiveStability = baseStability
-    ? {
-        ...baseStability,
-        temperatureCap: hasTempOverride
-          ? Math.max(baseStability.temperatureCap, Math.max(0, Math.min(2, tempOverride)))
-          : baseStability.temperatureCap,
-      }
-    : null;
+  const baseStability = sanitizeStability(job.preset.stability ?? null);
+  const effectiveStability = {
+    ...baseStability,
+    temperatureCap: hasTempOverride
+      ? Math.max(baseStability.temperatureCap, Math.max(0, Math.min(2, tempOverride)))
+      : baseStability.temperatureCap,
+  };
   const runtime = resolveStabilityRuntime({
     stability: effectiveStability,
     model: job.preset.model,

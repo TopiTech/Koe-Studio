@@ -26,6 +26,27 @@ function extractErrorMessage(body: unknown): string | undefined {
   return undefined;
 }
 
+function combineSignals(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutSignal: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!callerSignal) return { signal: timeoutSignal, cleanup: () => undefined };
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  const onTimeoutAbort = () => controller.abort(timeoutSignal.reason);
+  if (callerSignal.aborted) onCallerAbort();
+  else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  if (timeoutSignal.aborted) onTimeoutAbort();
+  else timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+      timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+    },
+  };
+}
+
 async function requestJson<T>(
   url: string,
   init?: RequestInit,
@@ -33,9 +54,8 @@ async function requestJson<T>(
 ): Promise<T> {
   const timeoutController = new AbortController();
   const timer = window.setTimeout(() => timeoutController.abort(), timeoutMs);
-  const signal = init?.signal
-    ? AbortSignal.any([init.signal, timeoutController.signal])
-    : timeoutController.signal;
+  const combined = combineSignals(init?.signal, timeoutController.signal);
+  const signal = combined.signal;
 
   const headers = new Headers(init?.headers);
   if (init?.body !== undefined && !headers.has('Content-Type')) {
@@ -61,6 +81,7 @@ async function requestJson<T>(
     throw err;
   } finally {
     window.clearTimeout(timer);
+    combined.cleanup();
   }
   if (!res.ok) {
     let errorMsg: string | undefined;
@@ -97,7 +118,7 @@ function assertObjectField<T>(res: unknown, field: string): T {
 }
 
 function assertArrayField<T>(res: unknown, field: string): T[] {
-  if (!isObject(res) || !Array.isArray(res[field])) {
+  if (!isObject(res) || !Array.isArray(res[field]) || !res[field].every(isObject)) {
     throw new Error(`サーバー応答に有効な ${field} が含まれていません。`);
   }
   return res[field] as T[];

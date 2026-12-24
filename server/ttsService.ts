@@ -5,6 +5,7 @@ import {
   fingerprintDistance,
   isValidFingerprint,
   MAX_STABILITY_SEED,
+  type StabilityRuntime,
   resolveStabilityRuntime,
   sanitizeStability,
   selectStableCandidate,
@@ -16,6 +17,7 @@ import type {
   VoiceFingerprint,
 } from '../shared/types';
 import { masterVoiceConsistency, type VoiceConsistencyResult } from './audio';
+import { composeSignals } from './fsUtil';
 import { GeminiApiError, generateGeminiTts, type TtsGenerationResult } from './gemini';
 import { computeVoiceFingerprint, emptyFingerprint } from './voiceFingerprint';
 
@@ -45,6 +47,8 @@ export interface VoiceStabilizerOptions {
 
 const SEED_STRIDE = 104729;
 
+type ActiveStabilityRuntime = StabilityRuntime & { seed: number; temperature: number };
+
 function cloneBuffer(buf: Buffer): Buffer {
   const copy = Buffer.allocUnsafe(buf.length);
   buf.copy(copy);
@@ -60,6 +64,16 @@ function abortError(): Error {
 function cloneFingerprint(fp: VoiceFingerprint | null | undefined): VoiceFingerprint | null {
   if (!fp) return null;
   return { ...fp, bandEnergies: [...fp.bandEnergies] };
+}
+
+function cloneStabilizedResult(result: StabilizedTtsResult): StabilizedTtsResult {
+  return {
+    ...result,
+    wav: { ...result.wav, buffer: cloneBuffer(result.wav.buffer) },
+    fingerprint: cloneFingerprint(result.fingerprint),
+    rawMetrics: result.rawMetrics ? { ...result.rawMetrics } : null,
+    stability: { ...result.stability },
+  };
 }
 
 function isFatalQuotaOrAuthError(err: unknown): err is GeminiApiError {
@@ -95,14 +109,22 @@ function pickPrioritizedError(errors: unknown[]): Error {
 export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
   const generate: RawTtsGenerator = options.generate ?? generateGeminiTts;
   const now = options.now ?? (() => Date.now());
-  const cacheMaxEntries = Math.max(1, options.cacheMaxEntries ?? 32);
-  const cacheMaxBytes = Math.max(1024, options.cacheMaxBytes ?? 24 * 1024 * 1024);
+  const finiteOption = (value: number | undefined, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  const cacheMaxEntries = Math.max(1, finiteOption(options.cacheMaxEntries, 32));
+  const cacheMaxBytes = Math.max(1024, finiteOption(options.cacheMaxBytes, 24 * 1024 * 1024));
 
   interface CacheEntry {
     result: StabilizedTtsResult;
     bytes: number;
   }
+  interface InFlightEntry {
+    promise: Promise<StabilizedTtsResult>;
+    controller: AbortController;
+    waiters: Set<object>;
+  }
   const cache = new Map<string, CacheEntry>();
+  const inFlight = new Map<string, InFlightEntry>();
   let cacheBytes = 0;
 
   function cacheGet(key: string): StabilizedTtsResult | null {
@@ -207,55 +229,13 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     };
   }
 
-  async function generateStabilized(
+  async function generateUncached(
     req: GenerateTtsRequest,
-    genOptions?: StabilizedGenerateOptions
+    genOptions: StabilizedGenerateOptions | undefined,
+    startedAt: number,
+    runtime: ActiveStabilityRuntime,
+    cacheKey: string | null
   ): Promise<StabilizedTtsResult> {
-    const startedAt = now();
-    const runtime = resolveStabilityRuntime({
-      stability: req.stability ?? null,
-      model: req.model,
-      mode: req.mode,
-      voiceName: req.voiceName,
-      speakers: req.speakers,
-      controls: req.controls,
-      useManualStyleOverride: req.useManualStyleOverride,
-      manualStyleOverride: req.manualStyleOverride,
-      temperature: req.temperature,
-      useTemperature: req.useTemperature,
-    });
-
-    if (!runtime.applied || runtime.seed === null || runtime.temperature === null) {
-      // Legacy path: unchanged single call, no mastering, no fingerprint.
-      const legacy = await generate(req, genOptions);
-      return {
-        ...legacy,
-        fingerprint: legacy.fingerprint ?? null,
-        stability: legacy.stability ?? {
-          applied: false,
-          seed: null,
-          temperature: runtime.temperature,
-          candidatesRequested: 1,
-          candidatesSucceeded: 1,
-          chosenIndex: 0,
-          anchorUsed: false,
-          driftDistance: null,
-          driftWarning: false,
-          loudnessNormalized: false,
-          cacheHit: false,
-        },
-      };
-    }
-
-    const cacheKey = buildCacheKey(req, true);
-    if (cacheKey) {
-      const hit = cacheGet(cacheKey);
-      if (hit) {
-        hit.latencyMs = Math.max(0, now() - startedAt);
-        return hit;
-      }
-    }
-
     const candidateCount = Math.max(1, runtime.candidates);
     const seeds: number[] = [];
     for (let i = 0; i < candidateCount; i++) {
@@ -268,28 +248,32 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     );
 
     const batchController = new AbortController();
-    const candidateSignal = genOptions?.signal
-      ? AbortSignal.any([genOptions.signal, batchController.signal])
-      : batchController.signal;
+    const combined = composeSignals(genOptions?.signal, batchController.signal);
+    const candidateSignal = combined.signal;
 
-    const settled = await Promise.allSettled(
-      requests.map(async (candidateReq, index) => {
-        if (index > 0 && genOptions?.acquireSlot) {
-          await genOptions.acquireSlot(candidateSignal);
-        }
-        if (candidateSignal.aborted) {
-          throw abortError();
-        }
-        try {
-          return await generate(candidateReq, { signal: candidateSignal });
-        } catch (err) {
-          if (isFatalQuotaOrAuthError(err)) {
-            batchController.abort();
+    let settled: PromiseSettledResult<TtsGenerationResult>[];
+    try {
+      settled = await Promise.allSettled(
+        requests.map(async (candidateReq, index) => {
+          if (index > 0 && genOptions?.acquireSlot) {
+            await genOptions.acquireSlot(candidateSignal);
           }
-          throw err;
-        }
-      })
-    );
+          if (candidateSignal.aborted) {
+            throw abortError();
+          }
+          try {
+            return await generate(candidateReq, { signal: candidateSignal });
+          } catch (err) {
+            if (isFatalQuotaOrAuthError(err)) {
+              batchController.abort();
+            }
+            throw err;
+          }
+        })
+      );
+    } finally {
+      combined.cleanup();
+    }
 
     if (genOptions?.signal?.aborted) {
       throw abortError();
@@ -393,11 +377,134 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     return finalResult;
   }
 
+  async function generateStabilized(
+    req: GenerateTtsRequest,
+    genOptions?: StabilizedGenerateOptions
+  ): Promise<StabilizedTtsResult> {
+    if (genOptions?.signal?.aborted) {
+      throw abortError();
+    }
+    const startedAt = now();
+    const runtime = resolveStabilityRuntime({
+      stability: req.stability ?? null,
+      model: req.model,
+      mode: req.mode,
+      voiceName: req.voiceName,
+      speakers: req.speakers,
+      controls: req.controls,
+      useManualStyleOverride: req.useManualStyleOverride,
+      manualStyleOverride: req.manualStyleOverride,
+      temperature: req.temperature,
+      useTemperature: req.useTemperature,
+    });
+
+    if (!runtime.applied || runtime.seed === null || runtime.temperature === null) {
+      // Legacy path: unchanged single call, no mastering, no fingerprint.
+      const legacy = await generate(req, genOptions);
+      return {
+        ...legacy,
+        fingerprint: legacy.fingerprint ?? null,
+        stability: legacy.stability ?? {
+          applied: false,
+          seed: null,
+          temperature: runtime.temperature,
+          candidatesRequested: 1,
+          candidatesSucceeded: 1,
+          chosenIndex: 0,
+          anchorUsed: false,
+          driftDistance: null,
+          driftWarning: false,
+          loudnessNormalized: false,
+          cacheHit: false,
+        },
+      };
+    }
+
+    const activeRuntime: ActiveStabilityRuntime = {
+      ...runtime,
+      seed: runtime.seed,
+      temperature: runtime.temperature,
+    };
+    const cacheKey = buildCacheKey(req, true);
+    if (cacheKey) {
+      const hit = cacheGet(cacheKey);
+      if (hit) {
+        hit.latencyMs = Math.max(0, now() - startedAt);
+        return hit;
+      }
+
+      const active = inFlight.get(cacheKey);
+      if (active) {
+        return awaitInFlight(active, genOptions?.signal, startedAt);
+      }
+    }
+
+    if (cacheKey === null) {
+      return generateUncached(req, genOptions, startedAt, activeRuntime, null);
+    }
+
+    const controller = new AbortController();
+    let entry: InFlightEntry;
+    const promise = generateUncached(
+      req,
+      { signal: controller.signal, acquireSlot: genOptions?.acquireSlot },
+      startedAt,
+      activeRuntime,
+      cacheKey
+    ).finally(() => {
+      if (inFlight.get(cacheKey) === entry) inFlight.delete(cacheKey);
+    });
+    // Prevent an unhandled rejection when every waiter aborts and shared work cancels.
+    promise.catch(() => undefined);
+    entry = { promise, controller, waiters: new Set() };
+    inFlight.set(cacheKey, entry);
+    return awaitInFlight(entry, genOptions?.signal, startedAt, true);
+  }
+
+  async function awaitInFlight(
+    entry: InFlightEntry,
+    callerSignal: AbortSignal | null | undefined,
+    startedAt: number,
+    isInitiator = false
+  ): Promise<StabilizedTtsResult> {
+    const waiter = {};
+    entry.waiters.add(waiter);
+    let onAbort: (() => void) | undefined;
+    const release = () => {
+      if (onAbort) callerSignal?.removeEventListener('abort', onAbort);
+      entry.waiters.delete(waiter);
+      if (entry.waiters.size === 0) entry.controller.abort();
+    };
+    try {
+      const callerAbort = callerSignal
+        ? new Promise<never>((_, reject) => {
+            if (callerSignal.aborted) {
+              reject(abortError());
+              return;
+            }
+            onAbort = () => reject(abortError());
+            callerSignal.addEventListener('abort', onAbort, { once: true });
+          })
+        : null;
+      const result = callerAbort
+        ? await Promise.race([entry.promise, callerAbort])
+        : await entry.promise;
+      if (isInitiator) return result;
+      const shared = cloneStabilizedResult(result);
+      shared.latencyMs = Math.max(0, now() - startedAt);
+      shared.stability = { ...shared.stability, cacheHit: true };
+      return shared;
+    } finally {
+      release();
+    }
+  }
+
   return {
     generateStabilized,
     clearCache(): void {
       cache.clear();
       cacheBytes = 0;
+      for (const entry of inFlight.values()) entry.controller.abort();
     },
     cacheSize(): number {
       return cache.size;

@@ -26,6 +26,7 @@ import type {
   VoiceFingerprint,
 } from '../shared/types';
 import type { TtsGenerationResult } from '../server/gemini';
+import { removeTempDirs } from './testHelpers';
 
 const SAMPLE_RATE = 24000;
 
@@ -903,9 +904,7 @@ describe('LocalStore stability persistence', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    for (const dir of tempDirs.splice(0)) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    await removeTempDirs(tempDirs);
   });
 
   it('applies defaults to legacy presets and persists anchor + settings updates', async () => {

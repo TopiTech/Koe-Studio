@@ -101,7 +101,7 @@ export function VoicePicker({
   }, [category, query]);
 
   const handleCreateSubmit = async () => {
-    if (!newPrompt.trim()) return;
+    if (!newPrompt.trim() || designingVoice) return;
     const ok = await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
     if (!ok || !isMountedRef.current) return;
     setNewName('');
@@ -246,6 +246,7 @@ export function VoicePicker({
                 key={cat}
                 type="button"
                 className={`chip ${category === cat ? 'selected' : ''}`}
+                aria-pressed={category === cat}
                 onClick={() => setCategory(cat)}
               >
                 {cat === 'custom'
@@ -273,7 +274,11 @@ export function VoicePicker({
                         <span className="badge badge-accent">0から作成</span>
                         <span className="badge mono">{voice.id.slice(0, 12)}</span>
                       </span>
-                      <span className="voice-card-summary" style={{ maxHeight: 34, overflow: 'hidden' }}>
+                      <span
+                        className="voice-card-summary"
+                        style={{ maxHeight: 34, overflow: 'hidden' }}
+                        title={voice.prompt || 'カスタムボイス'}
+                      >
                         {voice.prompt || 'カスタムボイス'}
                       </span>
                     </button>

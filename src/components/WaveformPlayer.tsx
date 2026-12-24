@@ -69,6 +69,14 @@ export function WaveformPlayer({
   const [canvasRevision, setCanvasRevision] = useState(0);
   const speedRef = useRef(SPEEDS[1]);
   const prevToggleSignalRef = useRef(togglePlaySignal);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     speedRef.current = SPEEDS[speedIdx];
@@ -189,7 +197,9 @@ export function WaveformPlayer({
     if (el.paused) {
       setAudioError(null);
       el.play().catch(() => {
-        setAudioError('音声の再生を開始できませんでした。');
+        if (isMountedRef.current) {
+          setAudioError('音声の再生を開始できませんでした。');
+        }
       });
     } else {
       el.pause();
@@ -261,7 +271,9 @@ export function WaveformPlayer({
     if (el.paused) {
       setAudioError(null);
       el.play().catch(() => {
-        setAudioError('音声の再生を開始できませんでした。');
+        if (isMountedRef.current) {
+          setAudioError('音声の再生を開始できませんでした。');
+        }
       });
     } else {
       el.pause();

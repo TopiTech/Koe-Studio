@@ -9,7 +9,7 @@ import type {
   VoiceFingerprint,
 } from '../shared/types';
 import { normalizeGeminiAudioToWav, type NormalizedWav, type RawAudioMetrics } from './audio';
-import { isPlainObject } from './fsUtil';
+import { composeSignals, isPlainObject } from './fsUtil';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
@@ -26,7 +26,10 @@ function isValidModelId(model: unknown): model is string {
   );
 }
 
-let cachedModels: { expiresAt: number; models: TtsModelOption[] } | null = null;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const MODEL_NEGATIVE_CACHE_TTL_MS = 10 * 1000;
+const cachedModelsByKey = new Map<string, { expiresAt: number; models: TtsModelOption[] }>();
+const modelRequestsInFlight = new Map<string, Promise<TtsModelOption[]>>();
 /** Models that rejected generationConfig.seed (400) — seed is omitted for them. */
 const seedUnsupportedModels = new Set<string>();
 
@@ -47,81 +50,116 @@ export function hasConfiguredApiKey(): boolean {
 }
 
 export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
-  if (cachedModels && Date.now() < cachedModels.expiresAt) {
-    return cachedModels.models;
-  }
-
   const apiKey = getApiKey();
   if (!apiKey) {
     return DEFAULT_TTS_MODELS;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    const res = await fetch(`${GEMINI_API_BASE}/models?pageSize=200`, {
-      headers: { 'x-goog-api-key': apiKey },
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      return DEFAULT_TTS_MODELS;
-    }
-
-    const parsedModels: unknown = await res.json();
-    const rawModels =
-      isPlainObject(parsedModels) && Array.isArray(parsedModels.models)
-        ? parsedModels.models.filter(isPlainObject)
-        : [];
-    const liveIds = new Set(
-      rawModels
-        .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
-        .filter((id) => /tts/i.test(id))
-    );
-
-    if (liveIds.size === 0) {
-      return DEFAULT_TTS_MODELS;
-    }
-
-    const merged: TtsModelOption[] = [];
-    const seen = new Set<string>();
-
-    for (const preset of DEFAULT_TTS_MODELS) {
-      if (liveIds.has(preset.id)) {
-        merged.push(preset);
-        seen.add(preset.id);
-      }
-    }
-
-    for (const raw of rawModels) {
-      const id = typeof raw.name === 'string' ? raw.name.replace(/^models\//, '') : '';
-      if (/tts/i.test(id) && !seen.has(id)) {
-        seen.add(id);
-        merged.push({
-          id,
-          displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : id,
-          badge: 'TTS',
-          description:
-            typeof raw.description === 'string' && raw.description
-              ? raw.description
-              : 'Gemini TTS model',
-          family: id.includes('3.8')
-            ? 'gemini-3.8'
-            : id.includes('3.1')
-              ? 'gemini-3.1'
-              : 'gemini-2.5',
-        });
-      }
-    }
-
-    const finalModels = merged.length > 0 ? merged : DEFAULT_TTS_MODELS;
-    cachedModels = { expiresAt: Date.now() + 5 * 60 * 1000, models: finalModels };
-    return finalModels;
-  } catch {
-    return DEFAULT_TTS_MODELS;
-  } finally {
-    clearTimeout(timer);
+  const cached = cachedModelsByKey.get(apiKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.models;
   }
+  const inFlight = modelRequestsInFlight.get(apiKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const request = (async (): Promise<TtsModelOption[]> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const rawModels: Record<string, unknown>[] = [];
+      let pageToken: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const url = new URL(`${GEMINI_API_BASE}/models`);
+        url.searchParams.set('pageSize', '200');
+        if (pageToken) url.searchParams.set('pageToken', pageToken);
+        const res = await fetch(url.toString(), {
+          headers: { 'x-goog-api-key': apiKey },
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          cachedModelsByKey.set(apiKey, {
+            expiresAt: Date.now() + MODEL_NEGATIVE_CACHE_TTL_MS,
+            models: DEFAULT_TTS_MODELS,
+          });
+          return DEFAULT_TTS_MODELS;
+        }
+        const parsedModels: unknown = await res.json();
+        if (!isPlainObject(parsedModels) || !Array.isArray(parsedModels.models)) break;
+        rawModels.push(...parsedModels.models.filter(isPlainObject));
+        pageToken =
+          typeof parsedModels.nextPageToken === 'string' && parsedModels.nextPageToken
+            ? parsedModels.nextPageToken
+            : undefined;
+        if (!pageToken) break;
+      }
+
+      const liveIds = new Set(
+        rawModels
+          .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
+          .filter((id) => /tts/i.test(id))
+      );
+
+      if (liveIds.size === 0) {
+        cachedModelsByKey.set(apiKey, {
+          expiresAt: Date.now() + MODEL_NEGATIVE_CACHE_TTL_MS,
+          models: DEFAULT_TTS_MODELS,
+        });
+        return DEFAULT_TTS_MODELS;
+      }
+
+      const merged: TtsModelOption[] = [];
+      const seen = new Set<string>();
+
+      for (const preset of DEFAULT_TTS_MODELS) {
+        if (liveIds.has(preset.id)) {
+          merged.push(preset);
+          seen.add(preset.id);
+        }
+      }
+
+      for (const raw of rawModels) {
+        const id = typeof raw.name === 'string' ? raw.name.replace(/^models\//, '') : '';
+        if (/tts/i.test(id) && !seen.has(id)) {
+          seen.add(id);
+          merged.push({
+            id,
+            displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : id,
+            badge: 'TTS',
+            description:
+              typeof raw.description === 'string' && raw.description
+                ? raw.description
+                : 'Gemini TTS model',
+            family: id.includes('3.8')
+              ? 'gemini-3.8'
+              : id.includes('3.1')
+                ? 'gemini-3.1'
+                : 'gemini-2.5',
+          });
+        }
+      }
+
+      const finalModels = merged.length > 0 ? merged : DEFAULT_TTS_MODELS;
+      cachedModelsByKey.set(apiKey, {
+        expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        models: finalModels,
+      });
+      return finalModels;
+    } catch {
+      cachedModelsByKey.set(apiKey, {
+        expiresAt: Date.now() + MODEL_NEGATIVE_CACHE_TTL_MS,
+        models: DEFAULT_TTS_MODELS,
+      });
+      return DEFAULT_TTS_MODELS;
+    } finally {
+      clearTimeout(timer);
+      modelRequestsInFlight.delete(apiKey);
+    }
+  })();
+
+  modelRequestsInFlight.set(apiKey, request);
+  return request;
 }
 
 export interface TtsGenerationResult {
@@ -168,6 +206,9 @@ export class GeminiApiError extends Error {
   }
 }
 
+const IMF_FIXDATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT$/i;
+
 function parseRetryAfterHeader(header: string | null): number | undefined {
   if (!header) return undefined;
   const trimmed = header.trim();
@@ -175,9 +216,11 @@ function parseRetryAfterHeader(header: string | null): number | undefined {
     const sec = Number(trimmed);
     return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined;
   }
-  const dateMs = Date.parse(trimmed);
-  if (!Number.isNaN(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
+  if (IMF_FIXDATE_RE.test(trimmed)) {
+    const dateMs = Date.parse(trimmed);
+    if (!Number.isNaN(dateMs)) {
+      return Math.max(0, dateMs - Date.now());
+    }
   }
   return undefined;
 }
@@ -297,9 +340,8 @@ export async function generateGeminiTts(
   const startedAt = Date.now();
   const timeoutController = new AbortController();
   const timer = setTimeout(() => timeoutController.abort(), 90000);
-  const combinedSignal = options?.signal
-    ? AbortSignal.any([options.signal, timeoutController.signal])
-    : timeoutController.signal;
+  const combined = composeSignals(options?.signal, timeoutController.signal);
+  const combinedSignal = combined.signal;
 
   const generationConfig: Record<string, unknown> = { ...payload.generationConfig };
   if (seedUnsupportedModels.has(req.model)) {
@@ -329,13 +371,14 @@ export async function generateGeminiTts(
             signal: combinedSignal,
           }
         );
-        latencyMs = Date.now() - startedAt;
         const parsedJson: unknown = await response.json().catch((parseErr: unknown) => {
           if (isAbortError(parseErr) || options?.signal?.aborted || timeoutController.signal.aborted) {
             throw parseErr;
           }
+          console.warn('Gemini returned a non-JSON response:', parseErr);
           return {};
         });
+        latencyMs = Date.now() - startedAt;
         json = isPlainObject(parsedJson) ? parsedJson : {};
       } catch (err) {
         if (options?.signal?.aborted) {
@@ -378,6 +421,7 @@ export async function generateGeminiTts(
     }
   } finally {
     clearTimeout(timer);
+    combined.cleanup();
   }
 
   if (!response || !response.ok) {
@@ -439,14 +483,30 @@ export async function generateGeminiTts(
   }
 
   const mimeType = typeof chosenInlineData.mimeType === 'string' ? chosenInlineData.mimeType : undefined;
-  const rawBytes = Buffer.from(chosenInlineData.data, 'base64');
+  const base64 = chosenInlineData.data;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+    throw new GeminiApiError('音声データのエンコード形式が不正です。', {
+      status: 502,
+      retryable: true,
+    });
+  }
+  const rawBytes = Buffer.from(base64, 'base64');
   if (rawBytes.length === 0) {
     throw new GeminiApiError('空の音声データが返却されました。再試行してください。', {
       status: 502,
       retryable: true,
     });
   }
-  const wav = normalizeGeminiAudioToWav(rawBytes, mimeType);
+  let wav: NormalizedWav;
+  try {
+    wav = normalizeGeminiAudioToWav(rawBytes, mimeType);
+  } catch (err) {
+    console.error('Failed to normalize Gemini audio:', err);
+    throw new GeminiApiError('返却された音声データを解析できませんでした。', {
+      status: 502,
+      retryable: true,
+    });
+  }
 
   return {
     wav,
@@ -494,19 +554,35 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
-  let res: Response;
+  let res: Response | undefined;
   let parsed: unknown;
+  const rawVoices: Record<string, unknown>[] = [];
   try {
-    res = await fetch(`${GEMINI_API_BASE}/voices?pageSize=200`, {
-      headers: { 'x-goog-api-key': apiKey },
-      signal: controller.signal,
-    });
-    parsed = await res.json().catch((parseErr: unknown) => {
-      if (isAbortError(parseErr) || controller.signal.aborted) {
-        throw parseErr;
-      }
-      return {};
-    });
+    let pageToken: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const url = new URL(`${GEMINI_API_BASE}/voices`);
+      url.searchParams.set('pageSize', '200');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      res = await fetch(url.toString(), {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: controller.signal,
+      });
+      parsed = await res.json().catch((parseErr: unknown) => {
+        if (isAbortError(parseErr) || controller.signal.aborted) {
+          throw parseErr;
+        }
+        console.warn('Voice list returned a non-JSON response:', parseErr);
+        return {};
+      });
+      if (!res.ok) break;
+      if (!isPlainObject(parsed) || !Array.isArray(parsed.voices)) break;
+      rawVoices.push(...parsed.voices.filter(isPlainObject));
+      pageToken =
+        typeof parsed.nextPageToken === 'string' && parsed.nextPageToken
+          ? parsed.nextPageToken
+          : undefined;
+      if (!pageToken) break;
+    }
   } catch (err) {
     if (isAbortError(err)) {
       throw new GeminiApiError('カスタムボイス一覧の取得がタイムアウトしました。', {
@@ -522,18 +598,15 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
     clearTimeout(timer);
   }
 
-  if (!res.ok) {
+  if (res && !res.ok) {
     throw parseGeminiErrorResponse(res.status, res.headers.get('retry-after'), parsed);
   }
 
-  const data = isPlainObject(parsed) ? (parsed as { voices?: unknown }) : {};
-  const voices = Array.isArray(data.voices) ? data.voices : [];
-  return voices
-    .filter(isPlainObject)
+  return rawVoices
     .filter(
       (v) =>
         typeof v.id === 'string' &&
-        v.id.length > 0 &&
+        CUSTOM_VOICE_ID_RE.test(v.id) &&
         (v.type === 'prompted' || v.id.startsWith('voice_'))
     )
     .map((v) => mapCustomVoice(v));
@@ -606,6 +679,7 @@ export async function createDesignedVoice(
       if (isAbortError(parseErr) || controller.signal.aborted) {
         throw parseErr;
       }
+      console.warn('Voice Design returned a non-JSON response:', parseErr);
       return {};
     });
     data = isPlainObject(parsedDesign) ? parsedDesign : {};
@@ -642,8 +716,12 @@ export async function createDesignedVoice(
   if (sampleMimeValid && typeof sampleAudio?.data === 'string' && sampleAudio.data.length > 0) {
     const raw = Buffer.from(sampleAudio.data, 'base64');
     if (raw.length > 0) {
-      const wav = normalizeGeminiAudioToWav(raw, sampleMime);
-      sampleAudioUrl = `data:audio/wav;base64,${wav.buffer.toString('base64')}`;
+      try {
+        const wav = normalizeGeminiAudioToWav(raw, sampleMime);
+        sampleAudioUrl = `data:audio/wav;base64,${wav.buffer.toString('base64')}`;
+      } catch (err) {
+        console.warn('Voice Design sample audio could not be normalized:', err);
+      }
     }
   }
 
@@ -677,15 +755,19 @@ export async function deleteCustomVoice(voiceId: string): Promise<void> {
       signal: controller.signal,
     });
     if (res.ok) {
+      await res.body?.cancel();
       data = {};
     } else {
       const parsedDelete: unknown = await res.json().catch((parseErr: unknown) => {
         if (isAbortError(parseErr) || controller.signal.aborted) {
           throw parseErr;
         }
+        console.warn('Voice delete returned a non-JSON response:', parseErr);
         return {};
       });
-      data = isPlainObject(parsedDelete) ? (parsedDelete as typeof data) : {};
+      data = isPlainObject(parsedDelete)
+        ? { error: isPlainObject(parsedDelete.error) ? parsedDelete.error : undefined }
+        : {};
     }
   } catch (err) {
     if (isAbortError(err)) {

@@ -40,10 +40,16 @@ export function getActiveProSettingLabels(input: ProSettingsCheckInput): string[
   const labels: string[] = [];
   if (input.controls.expressiveness !== 0) labels.push('抑揚');
   if (input.controls.intimacy !== 0) labels.push('マイク距離');
-  if (input.controls.accent.trim()) labels.push('アクセント');
+  if (typeof input.controls.accent === 'string' && input.controls.accent.trim()) {
+    labels.push('アクセント');
+  }
   if (input.useManualStyleOverride) labels.push('手動プロンプト');
   if (!input.useTemperature) labels.push('Temperature無効');
-  if (input.mode === 'multi' && input.speakers.some((s) => s.styleNote.trim().length > 0)) {
+  if (
+    input.mode === 'multi' &&
+    Array.isArray(input.speakers) &&
+    input.speakers.some((s) => typeof s?.styleNote === 'string' && s.styleNote.trim().length > 0)
+  ) {
     labels.push('話者別メモ');
   }
   return labels;
@@ -60,7 +66,8 @@ export function formatSampleScript(
 ): string {
   const a = speakerALabel?.trim() || '話者A';
   const b = speakerBLabel?.trim() || '話者B';
-  return template.replace(/\{A\}/g, a).replace(/\{B\}/g, b);
+  const labels: Record<string, string> = { A: a, B: b };
+  return template.replace(/\{([AB])\}/g, (_match, key: string) => labels[key]);
 }
 
 export function sanitizeDownloadFilename(name: string, fallback = 'audio'): string {
@@ -232,7 +239,7 @@ export function summarizeTuningProfile(
   if (controls.intimacy !== 0) {
     parts.push(`距離: ${INTIMACY_LABELS[clampSlider(controls.intimacy, -1, 1) + 1]}`);
   }
-  if (controls.emotions.length > 0) {
+  if (Array.isArray(controls.emotions) && controls.emotions.length > 0) {
     const labels = controls.emotions
       .map((id) => EMOTION_OPTIONS.find((e) => e.id === id)?.label ?? id)
       .filter(Boolean);
@@ -258,14 +265,17 @@ export function summarizeTuningProfile(
 export function computeDatasetProgress(
   stats: Pick<DatasetJobStats, 'total' | 'done' | 'failed'>
 ): { processedPct: number; donePct: number } {
-  if (stats.total <= 0) {
+  const total = Number.isFinite(stats.total) ? stats.total : 0;
+  const doneCount = Number.isFinite(stats.done) ? stats.done : 0;
+  const failedCount = Number.isFinite(stats.failed) ? stats.failed : 0;
+  if (total <= 0) {
     return { processedPct: 0, donePct: 0 };
   }
-  const processed = Math.min(stats.total, Math.max(0, stats.done + stats.failed));
-  const done = Math.min(stats.total, Math.max(0, stats.done));
+  const processed = Math.min(total, Math.max(0, doneCount + failedCount));
+  const done = Math.min(total, Math.max(0, doneCount));
   return {
-    processedPct: Math.round((processed / stats.total) * 100),
-    donePct: Math.round((done / stats.total) * 100),
+    processedPct: Math.round((processed / total) * 100),
+    donePct: Math.round((done / total) * 100),
   };
 }
 
@@ -283,16 +293,25 @@ export function estimateDatasetGeneration(params: {
   estimatedMinutes: number;
   estimatedSizeMb: number;
 } {
-  const count = Math.max(0, Math.floor(params.count));
+  const safeNumber = (value: number, fallback: number) =>
+    Number.isFinite(value) ? value : fallback;
+  const count = Math.max(0, Math.min(5000, Math.floor(safeNumber(params.count, 0))));
+  const temperatureOverride = safeNumber(params.temperatureOverride, 0);
+  const stabilityCandidates = Math.max(
+    1,
+    Math.min(4, Math.floor(safeNumber(params.stabilityCandidates, 1)))
+  );
+  const concurrency = Math.max(1, Math.min(3, Math.floor(safeNumber(params.concurrency, 1))));
+  const minIntervalMs = Math.max(0, Math.min(60000, safeNumber(params.minIntervalMs, 1500)));
   const baseStability = params.preset.stability;
   const effectiveStability = baseStability
     ? {
         ...baseStability,
-        candidates: params.stabilityCandidates,
+        candidates: stabilityCandidates,
         temperatureCap: params.useTempOverride
           ? Math.max(
               baseStability.temperatureCap,
-              Math.max(0, Math.min(2, params.temperatureOverride))
+              Math.max(0, Math.min(2, temperatureOverride))
             )
           : baseStability.temperatureCap,
       }
@@ -307,7 +326,7 @@ export function estimateDatasetGeneration(params: {
     controls: params.preset.controls,
     useManualStyleOverride: params.preset.useManualStyleOverride,
     manualStyleOverride: params.preset.manualStyleOverride,
-    temperature: params.useTempOverride ? params.temperatureOverride : params.preset.temperature,
+    temperature: params.useTempOverride ? temperatureOverride : params.preset.temperature,
     useTemperature: params.useTempOverride ? true : params.preset.useTemperature,
   });
 
@@ -321,7 +340,7 @@ export function estimateDatasetGeneration(params: {
       estimatedSizeMb: 0,
     };
   }
-  const perCallSec = Math.max(3.5 / Math.max(1, params.concurrency), params.minIntervalMs / 1000);
+  const perCallSec = Math.max(3.5 / concurrency, minIntervalMs / 1000);
   const estimatedMinutes = Math.max(1, Math.ceil((apiCalls * perCallSec) / 60));
   const estimatedSizeMb = Math.max(1, Math.round(count * 0.19));
   return {

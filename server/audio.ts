@@ -1,5 +1,28 @@
 import { spawn } from 'node:child_process';
+import { constants as bufferConstants } from 'node:buffer';
 import type { QualityFlag } from '../shared/types';
+
+const MAX_WAV_DATA_BYTES = 0xffffffff - 36;
+const MAX_WAV_BUFFER_BYTES = Math.min(0xffffffff + 8, bufferConstants.MAX_LENGTH);
+
+function isValidWavFormat(sampleRate: number, channels: number, bitDepth: number): boolean {
+  return (
+    Number.isInteger(sampleRate) &&
+    sampleRate >= 8000 &&
+    sampleRate <= 192000 &&
+    Number.isInteger(channels) &&
+    channels >= 1 &&
+    channels <= 8 &&
+    Number.isInteger(bitDepth) &&
+    (bitDepth === 8 || bitDepth === 16 || bitDepth === 24 || bitDepth === 32)
+  );
+}
+
+function riffChunkLimit(buf: Buffer): number {
+  if (buf.length < 12) return 0;
+  const riffSize = buf.readUInt32LE(4);
+  return riffSize === 0xffffffff ? buf.length : Math.min(buf.length, 8 + riffSize);
+}
 
 export interface NormalizedWav {
   buffer: Buffer;
@@ -40,11 +63,15 @@ function parseSampleRate(mimeType: string | undefined, fallback = 24000): number
 }
 
 function isWavBuffer(buf: Buffer): boolean {
-  return (
-    buf.length >= 44 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WAVE'
-  );
+  if (
+    buf.length < 44 ||
+    buf.subarray(0, 4).toString('ascii') !== 'RIFF' ||
+    buf.subarray(8, 12).toString('ascii') !== 'WAVE'
+  ) {
+    return false;
+  }
+  const riffSize = buf.readUInt32LE(4);
+  return riffSize === 0xffffffff || (riffSize >= 4 && riffSize <= buf.length - 7);
 }
 
 /**
@@ -59,20 +86,21 @@ function inspectWavBuffer(buf: Buffer): NormalizedWav {
   let foundFmt = false;
   let foundData = false;
 
+  const limit = riffChunkLimit(buf);
   let offset = 12;
-  while (offset + 8 <= buf.length) {
+  while (offset + 8 <= limit) {
     const chunkId = buf.subarray(offset, offset + 4).toString('ascii');
     const chunkSize = buf.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
 
-    if (chunkId === 'fmt ' && dataStart + 16 <= buf.length) {
+    if (chunkId === 'fmt ' && dataStart + 16 <= limit) {
       channels = buf.readUInt16LE(dataStart + 2) || 1;
       sampleRate = buf.readUInt32LE(dataStart + 4) || 24000;
       bitDepth = buf.readUInt16LE(dataStart + 14) || 16;
       foundFmt = true;
       if (foundData) break;
     } else if (chunkId === 'data' && !foundData) {
-      const available = Math.max(0, buf.length - dataStart);
+      const available = Math.max(0, limit - dataStart);
       dataSize = chunkSize === 0xffffffff || chunkSize > available ? available : chunkSize;
       foundData = true;
       if (foundFmt) break;
@@ -81,7 +109,9 @@ function inspectWavBuffer(buf: Buffer): NormalizedWav {
     if (chunkSize === 0xffffffff) {
       break;
     }
-    offset = dataStart + chunkSize + (chunkSize % 2);
+    const nextOffset = dataStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
   if (!foundData) {
@@ -106,8 +136,24 @@ export function wrapPcmAsWav(
   const byteRate = sampleRate * channels * (bitDepth / 8);
   const blockAlign = channels * (bitDepth / 8);
   const dataSize = pcmBuffer.length;
-  if (dataSize > 0xffffffff - 36) {
-    throw new Error('WAV データサイズが 4GB 上限を超えています。');
+  const headerSafe =
+    Number.isInteger(sampleRate) &&
+    sampleRate > 0 &&
+    sampleRate <= 0xffffffff &&
+    Number.isInteger(channels) &&
+    channels >= 1 &&
+    channels <= 0xffff &&
+    Number.isInteger(bitDepth) &&
+    bitDepth >= 8 &&
+    bitDepth <= 0xffff &&
+    byteRate <= 0xffffffff &&
+    blockAlign <= 0xffff;
+  if (
+    !headerSafe ||
+    dataSize > MAX_WAV_DATA_BYTES ||
+    44 + dataSize > MAX_WAV_BUFFER_BYTES
+  ) {
+    throw new Error('WAV データサイズまたは形式が上限を超えています。');
   }
 
   const header = Buffer.alloc(44);
@@ -161,13 +207,14 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
   let pcm: Buffer | null = null;
   let foundFmt = false;
 
+  const limit = riffChunkLimit(wavBuffer);
   let offset = 12;
-  while (offset + 8 <= wavBuffer.length) {
+  while (offset + 8 <= limit) {
     const chunkId = wavBuffer.subarray(offset, offset + 4).toString('ascii');
     const chunkSize = wavBuffer.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
 
-    if (chunkId === 'fmt ' && dataStart + 16 <= wavBuffer.length) {
+    if (chunkId === 'fmt ' && dataStart + 16 <= limit) {
       audioFormat = wavBuffer.readUInt16LE(dataStart);
       channels = wavBuffer.readUInt16LE(dataStart + 2) || 1;
       sampleRate = wavBuffer.readUInt32LE(dataStart + 4) || 24000;
@@ -175,7 +222,7 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
       foundFmt = true;
       if (pcm) break;
     } else if (chunkId === 'data' && !pcm) {
-      const available = Math.max(0, wavBuffer.length - dataStart);
+      const available = Math.max(0, limit - dataStart);
       const effectiveSize = chunkSize === 0xffffffff || chunkSize > available ? available : chunkSize;
       pcm = wavBuffer.subarray(dataStart, dataStart + effectiveSize);
       if (foundFmt) break;
@@ -184,7 +231,9 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
     if (chunkSize === 0xffffffff) {
       break;
     }
-    offset = dataStart + chunkSize + (chunkSize % 2);
+    const nextOffset = dataStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
   if (!pcm) {
@@ -203,8 +252,24 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
 }
 
 function linearToDb(value: number): number {
-  if (value <= 0) return -96;
+  if (!Number.isFinite(value) || value <= 0) return -96;
   return Number((20 * Math.log10(value)).toFixed(2));
+}
+
+function validOverrideMetrics(value: RawAudioMetrics | undefined): RawAudioMetrics | null {
+  if (!value) return null;
+  if (
+    !Number.isFinite(value.rmsDb) ||
+    !Number.isFinite(value.peakDb) ||
+    !Number.isFinite(value.clippingRatio)
+  ) {
+    return null;
+  }
+  return {
+    rmsDb: value.rmsDb,
+    peakDb: value.peakDb,
+    clippingRatio: Math.max(0, Math.min(1, value.clippingRatio)),
+  };
 }
 
 /**
@@ -220,13 +285,14 @@ export function postProcessDatasetWav(
   rawMetricsOverride?: RawAudioMetrics
 ): ProcessedDatasetWav {
   const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
+  const override = validOverrideMetrics(rawMetricsOverride);
   if (audioFormat !== 1 || bitDepth !== 16 || channels !== 1) {
     const inspected = inspectWavBuffer(wavBuffer);
     return {
       wav: inspected,
-      rmsDb: rawMetricsOverride?.rmsDb ?? -96,
-      peakDb: rawMetricsOverride?.peakDb ?? -96,
-      clippingRatio: rawMetricsOverride?.clippingRatio ?? 0,
+      rmsDb: override?.rmsDb ?? -96,
+      peakDb: override?.peakDb ?? -96,
+      clippingRatio: override?.clippingRatio ?? 0,
       flags: [],
     };
   }
@@ -235,9 +301,9 @@ export function postProcessDatasetWav(
   if (totalSamples === 0) {
     return {
       wav: wrapPcmAsWav(Buffer.alloc(0), sampleRate, 1, 16),
-      rmsDb: rawMetricsOverride?.rmsDb ?? -96,
-      peakDb: rawMetricsOverride?.peakDb ?? -96,
-      clippingRatio: rawMetricsOverride?.clippingRatio ?? 0,
+      rmsDb: override?.rmsDb ?? -96,
+      peakDb: override?.peakDb ?? -96,
+      clippingRatio: override?.clippingRatio ?? 0,
       flags: ['near_silent', 'too_short'],
     };
   }
@@ -246,10 +312,10 @@ export function postProcessDatasetWav(
   let rmsDb: number;
   let peakDb: number;
   let clippingRatio: number;
-  if (rawMetricsOverride) {
-    rmsDb = rawMetricsOverride.rmsDb;
-    peakDb = rawMetricsOverride.peakDb;
-    clippingRatio = rawMetricsOverride.clippingRatio;
+  if (override) {
+    rmsDb = override.rmsDb;
+    peakDb = override.peakDb;
+    clippingRatio = override.clippingRatio;
   } else {
     let sumSq = 0;
     let rawPeak = 0;
@@ -303,13 +369,19 @@ export function postProcessDatasetWav(
   const outSamples = Math.max(0, trimEnd - trimStart);
   const outPcm = Buffer.alloc(outSamples * 2);
 
-  // Step 3: Peak-normalize non-silent audio to -1 dBFS
-  const isSilent = rmsDb < -48 || peakDb < -35;
+  // Step 3: Peak-normalize non-silent audio to -1 dBFS using the kept region's own level
+  let trimmedSumSq = 0;
   let trimmedPeak = 0;
   for (let i = 0; i < outSamples; i++) {
-    const abs = Math.abs(pcm.readInt16LE((trimStart + i) * 2));
+    const s = pcm.readInt16LE((trimStart + i) * 2);
+    const abs = Math.abs(s);
     if (abs > trimmedPeak) trimmedPeak = abs;
+    trimmedSumSq += s * s;
   }
+  const trimmedRmsDb =
+    outSamples > 0 ? linearToDb(Math.sqrt(trimmedSumSq / outSamples) / 32768) : -96;
+  const trimmedPeakDb = linearToDb(trimmedPeak / 32768);
+  const isSilent = trimmedRmsDb < -48 || trimmedPeakDb < -35;
 
   const targetPeak = Math.round(32767 * 10 ** (-1 / 20)); // ~29204 (-1 dBFS)
   const gain = !isSilent && trimmedPeak > 0 ? targetPeak / trimmedPeak : 1;
@@ -325,10 +397,11 @@ export function postProcessDatasetWav(
 
   // Step 4: Emit quality flags
   const flags: QualityFlag[] = [];
-  if (isSilent) flags.push('near_silent');
+  if (isSilent || rmsDb < -48 || peakDb < -35) flags.push('near_silent');
   if (clippingRatio > 0.005) flags.push('clipping');
-  if (wav.durationSec < Math.max(0.4, textLength * 0.04)) flags.push('too_short');
-  if (wav.durationSec > Math.max(8, textLength * 0.45 + 3)) flags.push('too_long');
+  const safeTextLength = Number.isFinite(textLength) ? Math.max(0, textLength) : 0;
+  if (wav.durationSec < Math.max(0.4, safeTextLength * 0.04)) flags.push('too_short');
+  if (wav.durationSec > Math.max(8, safeTextLength * 0.45 + 3)) flags.push('too_long');
 
   return { wav, rmsDb, peakDb, clippingRatio, flags };
 }
@@ -341,7 +414,14 @@ export function concatWavsWithSilence(
   silenceSec = 0.3,
   sampleRate = 24000
 ): NormalizedWav {
-  const silenceBytes = Math.round(sampleRate * Math.max(0, silenceSec)) * 2;
+  if (
+    !isValidWavFormat(sampleRate, 1, 16) ||
+    !Number.isFinite(silenceSec) ||
+    silenceSec < 0
+  ) {
+    throw new Error('不正な無音挿入長またはサンプルレートです。');
+  }
+  const silenceBytes = Math.round(sampleRate * silenceSec) * 2;
   const pcmChunks: Buffer[] = [];
   let totalPcmBytes = 0;
 
@@ -364,7 +444,7 @@ export function concatWavsWithSilence(
     totalPcmBytes += extracted.pcm.length;
   }
 
-  if (totalPcmBytes > 0xffffffff - 36) {
+  if (totalPcmBytes > MAX_WAV_DATA_BYTES || 44 + totalPcmBytes > MAX_WAV_BUFFER_BYTES) {
     throw new Error('WAV データサイズが 4GB 上限を超えています。');
   }
 
@@ -405,12 +485,25 @@ export function concatWavsWithSilence(
 
 let cachedHasFfmpeg: boolean | null = null;
 let cachedFalseUntil = 0;
+let ffmpegProbeInFlight: Promise<boolean> | null = null;
 const FFMPEG_NEGATIVE_CACHE_TTL_MS = 30_000;
+
+function killChildWithEscalation(child: ReturnType<typeof spawn>): () => void {
+  child.kill('SIGTERM');
+  const escalate = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+  }, 1000);
+  escalate.unref();
+  return () => clearTimeout(escalate);
+}
 
 /**
  * Detects whether ffmpeg is available on PATH.
  * Positive detections are cached for the process lifetime; negative detections
  * expire after a short TTL so transient probe failures or later installs recover.
+ * Concurrent probes share one in-flight promise.
  */
 export async function detectFfmpeg(): Promise<boolean> {
   if (cachedHasFfmpeg === true) {
@@ -419,37 +512,50 @@ export async function detectFfmpeg(): Promise<boolean> {
   if (cachedHasFfmpeg === false && Date.now() < cachedFalseUntil) {
     return false;
   }
+  if (ffmpegProbeInFlight) {
+    return ffmpegProbeInFlight;
+  }
 
-  const detected = await new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolve(ok);
-    };
+  const probe = (async (): Promise<boolean> => {
+    const detected = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let clearEscalation: (() => void) | undefined;
+      let escalationFallback: ReturnType<typeof setTimeout> | undefined;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearEscalation?.();
+        clearTimeout(escalationFallback);
+        clearTimeout(timer);
+        resolve(ok);
+      };
 
-    try {
-      const child = spawn('ffmpeg', ['-version'], { stdio: 'ignore' });
-      const timer = setTimeout(() => {
-        child.kill();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const child = spawn('ffmpeg', ['-version'], { stdio: 'ignore' });
+        timer = setTimeout(() => {
+          timedOut = true;
+          clearEscalation = killChildWithEscalation(child);
+          escalationFallback = setTimeout(() => finish(false), 2000);
+          escalationFallback.unref();
+        }, 3000);
+        child.on('error', () => finish(false));
+        child.on('close', (code) => finish(timedOut ? false : code === 0));
+      } catch {
         finish(false);
-      }, 3000);
-      child.on('error', () => {
-        clearTimeout(timer);
-        finish(false);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        finish(code === 0);
-      });
-    } catch {
-      finish(false);
-    }
+      }
+    });
+
+    cachedHasFfmpeg = detected;
+    cachedFalseUntil = detected ? 0 : Date.now() + FFMPEG_NEGATIVE_CACHE_TTL_MS;
+    return detected;
+  })().finally(() => {
+    ffmpegProbeInFlight = null;
   });
 
-  cachedHasFfmpeg = detected;
-  cachedFalseUntil = detected ? 0 : Date.now() + FFMPEG_NEGATIVE_CACHE_TTL_MS;
-  return detected;
+  ffmpegProbeInFlight = probe;
+  return probe;
 }
 
 function createAbortError(message = '処理が中断されました。'): Error {
@@ -484,9 +590,12 @@ export async function resampleWavWithFfmpeg(
     return wavBuffer;
   }
 
+  const timeoutMs = Math.min(300000, Math.max(30000, Math.ceil(wavBuffer.length / 100000) * 1000));
   const rawOut = await new Promise<Buffer>((resolve, reject) => {
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let clearEscalation: (() => void) | undefined;
+    let pendingError: Error | null = null;
 
     const child = spawn(
       'ffmpeg',
@@ -515,38 +624,38 @@ export async function resampleWavWithFfmpeg(
     const errChunks: Buffer[] = [];
 
     const cleanup = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
+      clearTimeout(timer);
+      clearEscalation?.();
       signal?.removeEventListener('abort', onAbort);
     };
 
-    const fail = (err: Error) => {
+    const finish = (err: Error | null, buf?: Buffer) => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err);
+      if (err) reject(err);
+      else if (buf) resolve(buf);
     };
 
-    const succeed = (buf: Buffer) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(buf);
+    const terminate = (err: Error) => {
+      pendingError = err;
+      clearEscalation = killChildWithEscalation(child);
+      // Reject only after the child closes so no ffmpeg process or pipe is orphaned.
+      const fallback = setTimeout(() => finish(err), 2000);
+      fallback.unref();
+      child.once('close', () => {
+        clearTimeout(fallback);
+        finish(err);
+      });
     };
 
-    const onAbort = () => {
-      child.kill();
-      fail(createAbortError());
-    };
-
-    timer = setTimeout(() => {
-      child.kill();
-      fail(new Error('ffmpeg リサンプリングがタイムアウトしました。'));
-    }, 30000);
+    const onAbort = () => terminate(createAbortError());
 
     signal?.addEventListener('abort', onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      terminate(new Error('ffmpeg リサンプリングがタイムアウトしました。'));
+    }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
@@ -554,18 +663,30 @@ export async function resampleWavWithFfmpeg(
       // Ignore EPIPE when ffmpeg exits early; close handler reports stderr
     });
     child.on('error', (err) => {
-      fail(new Error(`ffmpeg 起動エラー: ${err.message}`));
+      finish(new Error(`ffmpeg 起動エラー: ${err.message}`));
     });
     child.on('close', (code) => {
-      if (code !== 0) {
-        const stderr = Buffer.concat(errChunks).toString('utf8').trim();
-        fail(new Error(`ffmpeg リサンプリング失敗 (exit ${code}): ${stderr || 'unknown error'}`));
+      if (pendingError) {
+        finish(pendingError);
         return;
       }
-      succeed(Buffer.concat(outChunks));
+      if (code !== 0) {
+        const stderr = Buffer.concat(errChunks)
+          .toString('utf8')
+          .split(/\r?\n/)
+          .find((line) => line.trim())?.trim()
+          .replace(/[A-Za-z]:[\\/][^\s:]+|\/[^\s:]+/g, '[path]')
+          .slice(0, 200);
+        finish(new Error(`ffmpeg リサンプリング失敗 (exit ${code}): ${stderr || 'unknown error'}`));
+        return;
+      }
+      finish(null, Buffer.concat(outChunks));
     });
 
     child.stdin.end(wavBuffer);
+    if (signal?.aborted) {
+      onAbort();
+    }
   });
 
   const extracted = extractPcmFromWav(rawOut);
@@ -620,12 +741,16 @@ export function masterVoiceConsistency(
   wavBuffer: Buffer,
   options: VoiceConsistencyOptions = {}
 ): VoiceConsistencyResult {
-  const targetRmsDb = options.targetRmsDb ?? -20;
-  const peakCeilingDb = options.peakCeilingDb ?? -1;
+  const finiteOption = (value: number | undefined, fallback: number, min: number, max: number) =>
+    typeof value === 'number' && Number.isFinite(value)
+      ? Math.max(min, Math.min(max, value))
+      : fallback;
+  const targetRmsDb = finiteOption(options.targetRmsDb, -20, -60, 0);
+  const peakCeilingDb = finiteOption(options.peakCeilingDb, -1, -60, -0.1);
   const trimSilence = options.trimSilence ?? true;
-  const silenceThresholdDb = options.silenceThresholdDb ?? -45;
-  const paddingMs = options.paddingMs ?? 60;
-  const fadeMs = options.fadeMs ?? 6;
+  const silenceThresholdDb = finiteOption(options.silenceThresholdDb, -45, -96, 0);
+  const paddingMs = finiteOption(options.paddingMs, 60, 0, 1000);
+  const fadeMs = finiteOption(options.fadeMs, 6, 0, 100);
 
   const { pcm, sampleRate, channels, bitDepth, audioFormat } = extractPcmFromWav(wavBuffer);
   const inspected = inspectWavBuffer(wavBuffer);
@@ -641,7 +766,7 @@ export function masterVoiceConsistency(
     applied: false,
   };
 
-  if (audioFormat !== 1 || bitDepth !== 16 || channels < 1) {
+  if (audioFormat !== 1 || bitDepth !== 16 || !isValidWavFormat(sampleRate, channels, bitDepth)) {
     return skipped;
   }
 
@@ -745,11 +870,12 @@ export function masterVoiceConsistency(
       if (i < fadeSamples) v *= i / fadeSamples;
       else if (i >= outSamples - fadeSamples) v *= (outSamples - 1 - i) / fadeSamples;
     }
-    outSumSq += v * v;
-    const abs = Math.abs(v);
-    if (abs > outPeak) outPeak = abs;
     const clamped = Math.max(-1, Math.min(1, v));
-    outPcm.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(clamped * 32767))), i * 2);
+    const quantized = Math.max(-32768, Math.min(32767, Math.round(clamped * 32767))) / 32768;
+    outSumSq += quantized * quantized;
+    const abs = Math.abs(quantized);
+    if (abs > outPeak) outPeak = abs;
+    outPcm.writeInt16LE(Math.round(quantized * 32768), i * 2);
   }
 
   const wav = wrapPcmAsWav(outPcm, sampleRate, 1, 16);
