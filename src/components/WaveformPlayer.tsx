@@ -99,6 +99,7 @@ export function WaveformPlayer({
     }
 
     const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
     let cancelled = false;
     (async () => {
       let ctx: AudioContext | null = null;
@@ -143,6 +144,7 @@ export function WaveformPlayer({
           setPeaks([]);
         }
       } finally {
+        window.clearTimeout(timeoutId);
         if (ctx) {
           await ctx.close().catch(() => undefined);
         }
@@ -151,6 +153,7 @@ export function WaveformPlayer({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [audioUrl]);
@@ -268,30 +271,30 @@ export function WaveformPlayer({
   const handleSeek = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const el = audioRef.current;
     const canvas = canvasRef.current;
-    if (!el || !canvas || !duration) return;
+    if (!el || !canvas || !duration || !Number.isFinite(el.duration) || el.duration <= 0) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = Math.max(
       0,
       Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16))
     );
-    el.currentTime = ratio * duration;
+    el.currentTime = ratio * el.duration;
     setCurrentTime(el.currentTime);
   };
 
   const handleSeekKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     const el = audioRef.current;
-    if (!el || !audioUrl || !duration) return;
+    if (!el || !audioUrl || !duration || !Number.isFinite(el.duration) || el.duration <= 0) return;
     const step = e.shiftKey ? 5 : 2;
     let nextTime: number | null = null;
     if (e.key === 'ArrowLeft') {
       nextTime = Math.max(0, el.currentTime - step);
     } else if (e.key === 'ArrowRight') {
-      nextTime = Math.min(duration, el.currentTime + step);
+      nextTime = Math.min(el.duration, el.currentTime + step);
     } else if (e.key === 'Home') {
       nextTime = 0;
     } else if (e.key === 'End') {
-      nextTime = duration;
+      nextTime = el.duration;
     }
     if (nextTime !== null) {
       e.preventDefault();

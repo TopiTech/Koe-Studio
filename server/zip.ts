@@ -14,7 +14,7 @@ function normalizeEntryName(name: string): string {
     throw new Error(`Invalid control character in ZIP entry name: ${name}`);
   }
   const normalized = name.replace(/\\/g, '/');
-  if (!normalized || normalized.startsWith('/')) {
+  if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
     throw new Error(`Invalid ZIP entry name: ${name}`);
   }
   const parts = normalized.split('/');

@@ -792,6 +792,111 @@ describe('voice stabilizer service', () => {
     expect(slotCalls).toBe(2);
     expect(result.stability.seed).toBeNull();
   });
+
+  it('aborts remaining Best-of-N candidates immediately on fatal RPD or auth errors', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    let callIdx = 0;
+    let releaseSlotWait: (() => void) | null = null;
+    const secondSlotEntered = new Promise<void>((resolve) => {
+      releaseSlotWait = resolve;
+    });
+
+    const stabilizer = createVoiceStabilizer({
+      generate: async (_req, opts) => {
+        callIdx += 1;
+        signals.push(opts?.signal);
+        if (callIdx === 1) {
+          await secondSlotEntered;
+          throw new GeminiApiError('Daily limit', {
+            status: 429,
+            retryable: false,
+            quotaKind: 'rpd',
+          });
+        }
+        return {
+          wav: wrapPcmAsWav(
+            makeToneWav({ freq: 200, amp: 0.3, seconds: 0.4 }).subarray(44),
+            SAMPLE_RATE,
+            1,
+            16
+          ),
+          compiledStyle: 'natural',
+          latencyMs: 5,
+        };
+      },
+    });
+
+    let secondAborted = false;
+    await expect(
+      stabilizer.generateStabilized(
+        makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 3, temperatureCap: 0.3 } }),
+        {
+          acquireSlot: async (sig) => {
+            releaseSlotWait?.();
+            await new Promise<void>((_, reject) => {
+              if (sig?.aborted) {
+                secondAborted = true;
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+                return;
+              }
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  secondAborted = true;
+                  const err = new Error('aborted');
+                  err.name = 'AbortError';
+                  reject(err);
+                },
+                { once: true }
+              );
+            });
+          },
+        }
+      )
+    ).rejects.toMatchObject({ quotaKind: 'rpd' });
+
+    expect(callIdx).toBe(1);
+    expect(secondAborted).toBe(true);
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it('does not cache degraded Best-of-N results when fewer than requested candidates succeed', async () => {
+    let calls = 0;
+    const stabilizer = createVoiceStabilizer({
+      generate: async () => {
+        calls += 1;
+        if (calls === 2) {
+          throw new GeminiApiError('Daily limit', {
+            status: 429,
+            retryable: false,
+            quotaKind: 'rpd',
+          });
+        }
+        return {
+          wav: wrapPcmAsWav(
+            makeToneWav({ freq: 200, amp: 0.3, seconds: 0.4 }).subarray(44),
+            SAMPLE_RATE,
+            1,
+            16
+          ),
+          compiledStyle: 'natural',
+          latencyMs: 5,
+        };
+      },
+    });
+
+    const req = makeRequest({ stability: { ...DEFAULT_STABILITY, candidates: 3, temperatureCap: 0.3 } });
+    const first = await stabilizer.generateStabilized(req);
+    expect(first.stability.candidatesSucceeded).toBeLessThan(3);
+    expect(stabilizer.cacheSize()).toBe(0);
+
+    const second = await stabilizer.generateStabilized(req);
+    expect(second.stability.cacheHit).toBe(false);
+    expect(second.stability.candidatesSucceeded).toBe(3);
+    expect(stabilizer.cacheSize()).toBe(1);
+  });
 });
 
 describe('LocalStore stability persistence', () => {

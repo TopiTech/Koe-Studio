@@ -145,7 +145,7 @@ export function DatasetExportDialog({
     try {
       const text = await file.text();
       if (!isMountedRef.current) return;
-      const trimmedText = text.trim();
+      const trimmedText = text.replace(/^\uFEFF/, '').trim();
       if (!trimmedText) {
         setError('テキストファイルが空です。');
         return;
@@ -228,7 +228,9 @@ export function DatasetExportDialog({
         rvcSampleRate,
         stabilityCandidates,
       });
-      onClose();
+      if (isMountedRef.current) {
+        onClose();
+      }
     } catch (err) {
       if (isMountedRef.current) {
         setError(err instanceof Error ? err.message : 'ジョブの作成に失敗しました。');

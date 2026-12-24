@@ -16,8 +16,9 @@ import {
   DatasetHttpError,
   DatasetJobManager,
   type DatasetJobDeps,
+  type PreparedDatasetZip,
 } from './datasetJob';
-import { isPlainObject } from './fsUtil';
+import { getErrnoCode, isPlainObject } from './fsUtil';
 import {
   createDesignedVoice,
   deleteCustomVoice,
@@ -41,8 +42,13 @@ function isLoopbackHostname(hostname: string): boolean {
 }
 
 function parseHostHeaderHostname(hostHeader: string): string | null {
+  if (/[@/\\?#\s]/.test(hostHeader)) {
+    return null;
+  }
   try {
-    return new URL(`http://${hostHeader}`).hostname;
+    const parsed = new URL(`http://${hostHeader}`);
+    if (parsed.username || parsed.password) return null;
+    return parsed.hostname;
   } catch {
     return null;
   }
@@ -99,8 +105,16 @@ function isAbortError(err: unknown): boolean {
 function sendAudioFile(res: express.Response, filePath: string): void {
   res.setHeader('Content-Type', 'audio/wav');
   res.sendFile(filePath, (err) => {
-    if (!err || res.headersSent) return;
-    res.status(404).json({ error: '音声ファイルが見つかりません' });
+    if (!err || res.headersSent || res.destroyed) return;
+    res.removeHeader('Content-Type');
+    res.removeHeader('Cache-Control');
+    const isNotFound = getErrnoCode(err) === 'ENOENT';
+    if (!isNotFound) {
+      console.error('Failed to send audio file:', err);
+    }
+    res
+      .status(isNotFound ? 404 : 500)
+      .json({ error: isNotFound ? '音声ファイルが見つかりません' : '音声ファイルの読み込みに失敗しました' });
   });
 }
 
@@ -229,8 +243,13 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const originHeader = req.headers.origin;
       if (typeof originHeader === 'string' && originHeader.trim()) {
         try {
-          const originHost = new URL(originHeader).hostname;
-          if (!isLoopbackHostname(originHost)) {
+          const originUrl = new URL(originHeader);
+          if (
+            (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') ||
+            originUrl.username ||
+            originUrl.password ||
+            !isLoopbackHostname(originUrl.hostname)
+          ) {
             res.status(403).json({ error: '外部オリジンからの変更リクエストは許可されていません' });
             return;
           }
@@ -615,6 +634,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
     };
     res.on('close', onClose);
 
+    let prepared: PreparedDatasetZip | null = null;
     try {
       await datasetManager.initialize();
       let formats: DatasetFormatId[] | undefined;
@@ -666,7 +686,7 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
       const speakerSlug =
         typeof req.query.speakerSlug === 'string' ? req.query.speakerSlug : undefined;
 
-      const prepared = await datasetManager.prepareDatasetZip(req.params.id, {
+      prepared = await datasetManager.prepareDatasetZip(req.params.id, {
         formats,
         sbv2SampleRate,
         rvcSampleRate,
@@ -701,6 +721,9 @@ export function createApp(baseDir = ROOT_DIR, options?: { datasetDeps?: DatasetJ
         res.destroy(err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
+      if (prepared) {
+        datasetManager.releaseDatasetZip(prepared);
+      }
       res.off('close', onClose);
     }
   });

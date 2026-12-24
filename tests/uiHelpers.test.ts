@@ -161,6 +161,14 @@ describe('studio UI catalog and helpers', () => {
     expect(minimal.temperature).toBeUndefined();
     expect(tuningMatchesDraft(minimal, { ...draft, temperature: 1.2 })).toBe(true);
 
+    // Non-finite temperatures fall back safely on create and do not match on compare
+    const nanProfile = createCustomTuningFromDraft('NaNガード', {
+      ...draft,
+      temperature: Number.NaN,
+    });
+    expect(nanProfile.temperature).toBe(0.7);
+    expect(tuningMatchesDraft(profile, { ...draft, temperature: Number.NaN })).toBe(false);
+
     // Clone does not share emotions array reference
     const cloned = cloneCustomTuning(profile);
     cloned.controls.emotions.push('cheerful');

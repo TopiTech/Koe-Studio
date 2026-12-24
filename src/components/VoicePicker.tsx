@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Loader2, Play, Search, Sparkles, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { PREBUILT_VOICES, VOICE_CATEGORY_LABELS } from '../../shared/catalog';
 import { isCustomVoiceId } from '../../shared/promptCompiler';
 import type { CustomVoiceInfo, PrebuiltVoiceInfo } from '../../shared/types';
@@ -50,6 +50,14 @@ export function VoicePicker({
   const [showCreator, setShowCreator] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPrompt, setNewPrompt] = useState('');
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const customMatch = customVoices.find((v) => v.id === selectedVoice);
   const prebuiltMatch = PREBUILT_VOICES.find(
@@ -95,7 +103,7 @@ export function VoicePicker({
   const handleCreateSubmit = async () => {
     if (!newPrompt.trim()) return;
     const ok = await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
-    if (!ok) return;
+    if (!ok || !isMountedRef.current) return;
     setNewName('');
     setNewPrompt('');
     setShowCreator(false);

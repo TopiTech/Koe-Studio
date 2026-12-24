@@ -96,14 +96,48 @@ function assertObjectField<T>(res: unknown, field: string): T {
   return res[field] as T;
 }
 
+function assertArrayField<T>(res: unknown, field: string): T[] {
+  if (!isObject(res) || !Array.isArray(res[field])) {
+    throw new Error(`サーバー応答に有効な ${field} が含まれていません。`);
+  }
+  return res[field] as T[];
+}
+
+function isTtsModelOption(value: unknown): value is ApiHealthResponse['models'][number] {
+  return (
+    isObject(value) &&
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.displayName === 'string' &&
+    typeof value.badge === 'string' &&
+    typeof value.description === 'string' &&
+    (value.family === 'gemini-3.8' || value.family === 'gemini-3.1' || value.family === 'gemini-2.5')
+  );
+}
+
 export const api = {
-  getHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
-    return requestJson<ApiHealthResponse>('/api/health', { signal });
+  async getHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
+    const res = await requestJson<unknown>('/api/health', { signal });
+    if (
+      !isObject(res) ||
+      typeof res.ok !== 'boolean' ||
+      typeof res.hasApiKey !== 'boolean' ||
+      !Array.isArray(res.models) ||
+      !res.models.every(isTtsModelOption)
+    ) {
+      throw new Error('サーバーのヘルスチェック応答が不正です。');
+    }
+    return {
+      ok: res.ok,
+      hasApiKey: res.hasApiKey,
+      hasFfmpeg: typeof res.hasFfmpeg === 'boolean' ? res.hasFfmpeg : undefined,
+      models: res.models,
+    };
   },
 
   async listCustomVoices(signal?: AbortSignal): Promise<CustomVoiceInfo[]> {
-    const res = await requestJson<{ voices: CustomVoiceInfo[] }>('/api/voices', { signal });
-    return Array.isArray(res.voices) ? res.voices : [];
+    const res = await requestJson<unknown>('/api/voices', { signal });
+    return assertArrayField<CustomVoiceInfo>(res, 'voices');
   },
 
   designVoice(
@@ -126,8 +160,8 @@ export const api = {
   },
 
   async listPresets(signal?: AbortSignal): Promise<VoicePreset[]> {
-    const res = await requestJson<{ presets: VoicePreset[] }>('/api/presets', { signal });
-    return Array.isArray(res.presets) ? res.presets : [];
+    const res = await requestJson<unknown>('/api/presets', { signal });
+    return assertArrayField<VoicePreset>(res, 'presets');
   },
 
   async createPreset(preset: Partial<VoicePreset>): Promise<VoicePreset> {
@@ -156,16 +190,16 @@ export const api = {
   },
 
   async importPresets(presets: Partial<VoicePreset>[], replace = false): Promise<VoicePreset[]> {
-    const res = await requestJson<{ presets: VoicePreset[] }>('/api/presets/import', {
+    const res = await requestJson<unknown>('/api/presets/import', {
       method: 'POST',
       body: JSON.stringify({ presets, replace }),
     });
-    return Array.isArray(res.presets) ? res.presets : [];
+    return assertArrayField<VoicePreset>(res, 'presets');
   },
 
   async listTakes(signal?: AbortSignal): Promise<TakeRecord[]> {
-    const res = await requestJson<{ takes: TakeRecord[] }>('/api/takes', { signal });
-    return Array.isArray(res.takes) ? res.takes : [];
+    const res = await requestJson<unknown>('/api/takes', { signal });
+    return assertArrayField<TakeRecord>(res, 'takes');
   },
 
   async deleteTake(id: string): Promise<void> {
@@ -201,8 +235,8 @@ export const api = {
   },
 
   async listDatasetJobs(signal?: AbortSignal): Promise<DatasetJobSummary[]> {
-    const res = await requestJson<{ jobs: DatasetJobSummary[] }>('/api/datasets', { signal });
-    return Array.isArray(res.jobs) ? res.jobs : [];
+    const res = await requestJson<unknown>('/api/datasets', { signal });
+    return assertArrayField<DatasetJobSummary>(res, 'jobs');
   },
 
   async createDatasetJob(req: CreateDatasetJobRequest): Promise<DatasetJobDetail> {

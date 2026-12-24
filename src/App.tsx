@@ -191,6 +191,7 @@ export function App() {
   const editorMenuRef = useRef<HTMLDivElement | null>(null);
   const sampleMenuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
   const busyFavoriteIdsRef = useRef(new Set<string>());
   const deletingVoiceIdRef = useRef<string | null>(null);
   const playbackIntentRef = useRef(0);
@@ -239,7 +240,9 @@ export function App() {
   );
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -379,7 +382,7 @@ export function App() {
     const seq = ++datasetFetchSeqRef.current;
     try {
       const jobs = await api.listDatasetJobs(signal);
-      if (!signal?.aborted && seq === datasetFetchSeqRef.current) {
+      if (!signal?.aborted && isMountedRef.current && seq === datasetFetchSeqRef.current) {
         setDatasetJobs(jobs);
       }
     } catch {
@@ -729,6 +732,7 @@ export function App() {
     setSaving(true);
     setErrorMsg(null);
     const targetPresetId = activePresetId;
+    const sessionAtSaveStart = draftSessionRef.current;
     const preSaveDraftJson = JSON.stringify(draft);
     const preSaveTagsInput = tagsInput;
     try {
@@ -741,6 +745,7 @@ export function App() {
       setPresets((prev) => [created, ...prev]);
       if (
         activePresetIdRef.current === targetPresetId &&
+        draftSessionRef.current === sessionAtSaveStart &&
         JSON.stringify(draftRef.current) === preSaveDraftJson &&
         tagsInputRef.current === preSaveTagsInput
       ) {
@@ -765,9 +770,10 @@ export function App() {
     try {
       await api.deletePreset(deletingId);
       const next = presetsRef.current.filter((p) => p.id !== deletingId);
-      setPresets(next);
+      setPresets((prev) => prev.filter((p) => p.id !== deletingId));
       if (activePresetIdRef.current === deletingId) {
         if (next.length > 0) {
+          draftSessionRef.current += 1;
           setActivePresetId(next[0].id);
           setDraft(toDraft(next[0]));
           setTagsInput(next[0].tags.join(', '));
@@ -809,6 +815,7 @@ export function App() {
   const handleSetAnchor = async (take: TakeRecord) => {
     const targetPreset = activePreset;
     if (!targetPreset || !take.fingerprint || updatingAnchor) return;
+    const sessionAtStart = draftSessionRef.current;
     setUpdatingAnchor(true);
     try {
       const nextStability: StabilitySettings = {
@@ -818,7 +825,10 @@ export function App() {
       };
       const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activePresetIdRef.current === targetPreset.id) {
+      if (
+        activePresetIdRef.current === targetPreset.id &&
+        draftSessionRef.current === sessionAtStart
+      ) {
         setDraft((prev) => ({
           ...prev,
           stability: {
@@ -839,6 +849,7 @@ export function App() {
   const handleClearAnchor = async () => {
     const targetPreset = activePreset;
     if (!targetPreset || updatingAnchor) return;
+    const sessionAtStart = draftSessionRef.current;
     setUpdatingAnchor(true);
     try {
       const nextStability: StabilitySettings = {
@@ -847,7 +858,10 @@ export function App() {
       };
       const updated = await api.updatePreset(targetPreset.id, { stability: nextStability });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activePresetIdRef.current === targetPreset.id) {
+      if (
+        activePresetIdRef.current === targetPreset.id &&
+        draftSessionRef.current === sessionAtStart
+      ) {
         setDraft((prev) => ({
           ...prev,
           stability: { ...prev.stability, anchorFingerprint: null },
@@ -868,7 +882,9 @@ export function App() {
     const a = document.createElement('a');
     a.href = url;
     a.download = `koe-studio-presets-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(`${presets.length}件のプリセットを書き出しました`);
   };
@@ -1028,6 +1044,7 @@ export function App() {
     setDesigningVoice(true);
     setErrorMsg(null);
     const targetPresetId = activePresetIdRef.current;
+    const sessionAtStart = draftSessionRef.current;
     try {
       const res = await api.designVoice({
         displayName,
@@ -1036,7 +1053,10 @@ export function App() {
         languageCode: 'ja-JP',
       });
       setCustomVoices((prev) => [res.voice, ...prev.filter((v) => v.id !== res.voice.id)]);
-      if (activePresetIdRef.current === targetPresetId) {
+      if (
+        activePresetIdRef.current === targetPresetId &&
+        draftSessionRef.current === sessionAtStart
+      ) {
         if (typeof speakerIndex === 'number') {
           setDraft((prev) => ({
             ...prev,
@@ -1103,9 +1123,9 @@ export function App() {
     setDeletingTakeId(id);
     try {
       await api.deleteTake(id);
-      const next = takesRef.current.filter((t) => t.id !== id);
-      setTakes(next);
-      setActiveTake((curr) => (curr?.id === id ? next[0] || null : curr));
+      const nextFallback = takesRef.current.filter((t) => t.id !== id)[0] || null;
+      setTakes((prev) => prev.filter((t) => t.id !== id));
+      setActiveTake((curr) => (curr?.id === id ? nextFallback : curr));
       setCompareAId((curr) => (curr === id ? null : curr));
       setCompareBId((curr) => (curr === id ? null : curr));
     } catch (err) {
@@ -1219,6 +1239,7 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const state = shortcutStateRef.current;
       const isMod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();

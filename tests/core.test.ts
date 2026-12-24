@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { normalizeGeminiAudioToWav, wrapPcmAsWav } from '../server/audio';
-import { generateGeminiTts, listCustomVoices, parseGeminiErrorResponse } from '../server/gemini';
+import {
+  createDesignedVoice,
+  generateGeminiTts,
+  listCustomVoices,
+  parseGeminiErrorResponse,
+} from '../server/gemini';
 import { LocalStore, StoreValidationError } from '../server/store';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import {
@@ -240,6 +245,141 @@ describe('promptCompiler', () => {
     const arrayErr = parseGeminiErrorResponse(500, null, ['not-an-object']);
     expect(arrayErr.status).toBe(500);
     expect(arrayErr.retryable).toBe(true);
+
+    const malformedDetailsErr = parseGeminiErrorResponse(429, null, {
+      error: {
+        message: 12345,
+        status: 999,
+        details: [
+          null,
+          'bad',
+          {
+            retryDelay: 500,
+            violations: [null, { quotaId: 'RequestsPerDayPerProject' }],
+          },
+        ],
+      },
+    });
+    expect(malformedDetailsErr.quotaKind).toBe('rpd');
+    expect(malformedDetailsErr.retryable).toBe(false);
+    expect(malformedDetailsErr.apiStatus).toBeUndefined();
+    expect(malformedDetailsErr.message).toContain('HTTP 429');
+  });
+
+  it('rejects non-audio inlineData mimeType from generateGeminiTts', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'text/plain',
+                      data: Buffer.from('not-audio').toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    try {
+      await expect(
+        generateGeminiTts({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          temperature: 0.5,
+          useTemperature: true,
+          controls: DEFAULT_CONTROLS,
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          script: 'テスト',
+        })
+      ).rejects.toMatchObject({ status: 502, retryable: true });
+
+      // Malformed parts array (null entries) returns 502 instead of TypeError
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [null] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      await expect(
+        generateGeminiTts({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          temperature: 0.5,
+          useTemperature: true,
+          controls: DEFAULT_CONTROLS,
+          useManualStyleOverride: false,
+          manualStyleOverride: '',
+          script: 'テスト',
+        })
+      ).rejects.toMatchObject({ status: 502, retryable: true });
+
+      // Picks valid audio part even if a non-audio inlineData part precedes it
+      const validWav = wrapPcmAsWav(Buffer.alloc(4800, 1), 24000, 1, 16).buffer.toString('base64');
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { inlineData: { mimeType: 'text/plain', data: Buffer.from('skip').toString('base64') } },
+                    { inlineData: { mimeType: 'audio/wav', data: validWav } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const picked = await generateGeminiTts({
+        model: 'gemini-3.8-flash-tts',
+        mode: 'single',
+        voiceName: 'Kore',
+        speakers: [],
+        temperature: 0.5,
+        useTemperature: true,
+        controls: DEFAULT_CONTROLS,
+        useManualStyleOverride: false,
+        manualStyleOverride: '',
+        script: 'テスト',
+      });
+      expect(picked.wav.durationSec).toBe(0.1);
+
+      // createDesignedVoice ignores non-audio sample_audio mime_type while keeping the created voice
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            id: 'voice_safe_sample',
+            display_name: 'SampleGuard',
+            sample_audio: {
+              mime_type: 'text/html',
+              data: Buffer.from('<script>alert(1)</script>').toString('base64'),
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const designed = await createDesignedVoice({ displayName: 'SampleGuard', prompt: 'calm' });
+      expect(designed.voice.id).toBe('voice_safe_sample');
+      expect(designed.sampleAudioUrl).toBeUndefined();
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
   });
 
   it('propagates AbortError instead of swallowing it during response body parsing', async () => {
@@ -454,6 +594,69 @@ describe('LocalStore', () => {
     await expect(store.importPresets(['bad'])).rejects.toBeInstanceOf(StoreValidationError);
   });
 
+  it('drops unsafe take URLs/invalid metrics and deduplicates preset and take IDs on load', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-sanitize-'));
+    tempDirs.push(tmp);
+    await fs.mkdir(path.join(tmp, 'data'), { recursive: true });
+    const nowIso = '2026-01-01T00:00:00.000Z';
+    await fs.writeFile(
+      path.join(tmp, 'data', 'presets.json'),
+      JSON.stringify([
+        { id: 'dup-preset', name: 'First' },
+        { id: 'dup-preset', name: 'Second' },
+      ]),
+      'utf8'
+    );
+    const validTake = {
+      id: 'take-good-1',
+      createdAt: nowIso,
+      presetId: 'dup-preset',
+      presetName: 'Test',
+      model: 'gemini-3.8-flash-tts',
+      mode: 'single',
+      voiceSummary: 'Kore',
+      temperature: 0.5,
+      script: 'hello',
+      compiledStyle: 'natural',
+      audioUrl: '/api/audio/take-good-1.wav',
+      byteLength: 100,
+      durationSec: 1.2,
+      latencyMs: 50,
+    };
+    await fs.writeFile(
+      path.join(tmp, 'data', 'history.json'),
+      JSON.stringify([
+        { ...validTake, id: 'take-xss', audioUrl: 'javascript:alert(1)' },
+        { ...validTake, id: 'take-ext', audioUrl: 'https://evil.example/a.wav' },
+        { ...validTake, id: 'take-neg', durationSec: -1 },
+        { ...validTake, id: 'take-bad-date', createdAt: 'invalid-date' },
+        { ...validTake, id: '../bad', audioUrl: '/api/audio/take-good-1.wav' },
+        validTake,
+        { ...validTake, script: 'duplicate-should-drop' },
+      ]),
+      'utf8'
+    );
+
+    const store = new LocalStore(tmp);
+    const presets = await store.listPresets();
+    expect(presets).toHaveLength(2);
+    expect(new Set(presets.map((p) => p.id)).size).toBe(2);
+
+    // Re-assigned duplicate ID is persisted so subsequent reload/update/delete use the same ID
+    const reloaded = await store.listPresets();
+    expect(reloaded.map((p) => p.id)).toEqual(presets.map((p) => p.id));
+    const renamed = await store.updatePreset(presets[1].id, { name: 'Second Updated' });
+    expect(renamed?.name).toBe('Second Updated');
+    expect(await store.deletePreset(presets[1].id)).toBe(true);
+
+    const takes = await store.listTakes();
+    expect(takes).toHaveLength(1);
+    expect(takes[0].id).toBe('take-good-1');
+    expect(takes[0].script).toBe('hello');
+    const reloadedTakes = await store.listTakes();
+    expect(reloadedTakes).toHaveLength(1);
+  });
+
   it('persists and sanitizes per-preset customTunings across create, update, and import', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-store-tunings-'));
     tempDirs.push(tmp);
@@ -600,6 +803,22 @@ describe('LocalStore', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       await expect(listCustomVoices()).rejects.toMatchObject({ status: 401 });
+
+      // Filters malformed entries without crashing
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            voices: [
+              null,
+              { id: 123, type: 'prompted' },
+              { id: 'voice_ok', display_name: '有効ボイス', type: 'prompted' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const voices = await listCustomVoices();
+      expect(voices).toHaveLength(1);
+      expect(voices[0].id).toBe('voice_ok');
 
       let callNum = 0;
       const wavBytes = wrapPcmAsWav(Buffer.alloc(4800, 1), 24000, 1, 16).buffer.toString('base64');

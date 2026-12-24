@@ -75,10 +75,18 @@ export function DatasetJobsPanel({
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
   const busySetRef = useRef(new Set<string>());
   const downloadingSetRef = useRef(new Set<string>());
+  const isMountedRef = useRef(true);
   const detailsRef = useRef(details);
   detailsRef.current = details;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const getDownloadFormats = (job: DatasetJobSummary): DatasetFormatId[] => {
     const custom = downloadFormatsMap[job.id];
@@ -98,10 +106,11 @@ export function DatasetJobsPanel({
 
   const expandedJob = expandedId ? jobs.find((j) => j.id === expandedId) : undefined;
   const expandedJobUpdatedAt = expandedJob?.updatedAt;
+  const hasExpandedJob = Boolean(expandedJob);
 
   useEffect(() => {
     if (!expandedId) return;
-    if (!expandedJob) {
+    if (!hasExpandedJob) {
       setExpandedId(null);
       return;
     }
@@ -130,7 +139,7 @@ export function DatasetJobsPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [expandedId, expandedJobUpdatedAt, Boolean(expandedJob)]);
+  }, [expandedId, expandedJobUpdatedAt, hasExpandedJob]);
 
   const runAction = async (
     jobId: string,
@@ -143,7 +152,7 @@ export function DatasetJobsPanel({
     setBusyIds((prev) => ({ ...prev, [jobId]: true }));
     try {
       await fn();
-      if (opts?.isDelete) {
+      if (isMountedRef.current && opts?.isDelete) {
         setExpandedId((prev) => (prev === jobId ? null : prev));
         setDetails((prev) => {
           const next = { ...prev };
@@ -157,16 +166,22 @@ export function DatasetJobsPanel({
         });
       }
       await onRefresh();
-      onToast(successMsg);
+      if (isMountedRef.current) {
+        onToast(successMsg);
+      }
     } catch (err) {
-      onError(err instanceof Error ? err.message : '操作に失敗しました');
+      if (isMountedRef.current) {
+        onError(err instanceof Error ? err.message : '操作に失敗しました');
+      }
     } finally {
       busySetRef.current.delete(jobId);
-      setBusyIds((prev) => {
-        const next = { ...prev };
-        delete next[jobId];
-        return next;
-      });
+      if (isMountedRef.current) {
+        setBusyIds((prev) => {
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+      }
     }
   };
 
@@ -177,6 +192,8 @@ export function DatasetJobsPanel({
   const handleDownloadZip = async (job: DatasetJobSummary, formats: DatasetFormatId[]) => {
     if (formats.length === 0 || downloadingSetRef.current.has(job.id)) return;
     downloadingSetRef.current.add(job.id);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10 * 60 * 1000);
     setDownloadingIds((prev) => ({ ...prev, [job.id]: true }));
     try {
       const url = api.getDatasetDownloadUrl(
@@ -185,10 +202,15 @@ export function DatasetJobsPanel({
         hasFfmpeg ? job.options.sbv2SampleRate : 24000,
         hasFfmpeg ? job.options.rvcSampleRate : 24000
       );
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
       if (!res.ok) {
         let errorMsg = `ZIPダウンロードに失敗しました (HTTP ${res.status})`;
-        const text = await res.text().catch(() => '');
+        const text = await res.text().catch((readErr: unknown) => {
+          if (controller.signal.aborted) {
+            throw readErr;
+          }
+          return '';
+        });
         if (text) {
           try {
             const parsed: unknown = JSON.parse(text);
@@ -204,7 +226,9 @@ export function DatasetJobsPanel({
             // Keep HTTP status fallback
           }
         }
-        onError(errorMsg);
+        if (isMountedRef.current) {
+          onError(errorMsg);
+        }
         return;
       }
 
@@ -222,6 +246,7 @@ export function DatasetJobsPanel({
       } else if (asciiMatch?.[1]) {
         filename = asciiMatch[1];
       }
+      filename = filename.replace(/[/\\\x00-\x1f\x7f]/g, '_').trim() || `${job.options.speakerSlug}.zip`;
 
       const objectUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -231,16 +256,26 @@ export function DatasetJobsPanel({
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      onToast(`データセット ZIP（${filename}）をダウンロードしました`);
+      if (isMountedRef.current) {
+        onToast(`データセット ZIP（${filename}）をダウンロードしました`);
+      }
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'ZIPダウンロードに失敗しました');
+      if (!isMountedRef.current) return;
+      if (err instanceof Error && err.name === 'AbortError') {
+        onError('ZIPダウンロードがタイムアウトしました。時間をおいて再試行してください。');
+      } else {
+        onError(err instanceof Error ? err.message : 'ZIPダウンロードに失敗しました');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       downloadingSetRef.current.delete(job.id);
-      setDownloadingIds((prev) => {
-        const next = { ...prev };
-        delete next[job.id];
-        return next;
-      });
+      if (isMountedRef.current) {
+        setDownloadingIds((prev) => {
+          const next = { ...prev };
+          delete next[job.id];
+          return next;
+        });
+      }
     }
   };
 

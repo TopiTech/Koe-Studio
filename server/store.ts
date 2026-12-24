@@ -38,6 +38,8 @@ const MAX_TAKES = 50;
 const MAX_CUSTOM_TUNINGS = 50;
 const MAX_TUNING_NAME_LENGTH = 80;
 const PRESET_ID_UNSAFE_RE = /[/\\\x00-\x1f\x7f]/;
+const TAKE_AUDIO_URL_RE = /^\/api\/audio\/[a-zA-Z0-9_-]+\.wav$/;
+const TAKE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 export class StoreValidationError extends Error {
   constructor(message: string) {
@@ -46,21 +48,21 @@ export class StoreValidationError extends Error {
   }
 }
 
+function isValidSafeId(rawId: unknown): rawId is string {
+  if (typeof rawId !== 'string') return false;
+  const trimmed = rawId.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 80 &&
+    trimmed !== '.' &&
+    trimmed !== '..' &&
+    !trimmed.includes('..') &&
+    !PRESET_ID_UNSAFE_RE.test(trimmed)
+  );
+}
+
 function sanitizePresetId(rawId: unknown, existingIds: Set<string>): string {
-  let id: string | null = null;
-  if (typeof rawId === 'string') {
-    const trimmed = rawId.trim();
-    if (
-      trimmed.length > 0 &&
-      trimmed.length <= 80 &&
-      trimmed !== '.' &&
-      trimmed !== '..' &&
-      !trimmed.includes('..') &&
-      !PRESET_ID_UNSAFE_RE.test(trimmed)
-    ) {
-      id = trimmed;
-    }
-  }
+  let id: string | null = isValidSafeId(rawId) ? rawId.trim() : null;
   if (!id || existingIds.has(id)) {
     do {
       id = `preset-${crypto.randomUUID().slice(0, 8)}`;
@@ -324,7 +326,9 @@ function normalizeStoredTake(item: unknown): TakeRecord | null {
   if (!isPlainObject(item)) return null;
   if (
     typeof item.id !== 'string' ||
+    !TAKE_ID_RE.test(item.id) ||
     typeof item.createdAt !== 'string' ||
+    Number.isNaN(Date.parse(item.createdAt)) ||
     typeof item.presetName !== 'string' ||
     typeof item.model !== 'string' ||
     (item.mode !== 'single' && item.mode !== 'multi') ||
@@ -334,12 +338,16 @@ function normalizeStoredTake(item: unknown): TakeRecord | null {
     typeof item.script !== 'string' ||
     typeof item.compiledStyle !== 'string' ||
     typeof item.audioUrl !== 'string' ||
+    !TAKE_AUDIO_URL_RE.test(item.audioUrl) ||
     typeof item.byteLength !== 'number' ||
     !Number.isFinite(item.byteLength) ||
+    item.byteLength < 0 ||
     typeof item.durationSec !== 'number' ||
     !Number.isFinite(item.durationSec) ||
+    item.durationSec < 0 ||
     typeof item.latencyMs !== 'number' ||
-    !Number.isFinite(item.latencyMs)
+    !Number.isFinite(item.latencyMs) ||
+    item.latencyMs < 0
   ) {
     return null;
   }
@@ -473,9 +481,31 @@ export class LocalStore {
       await writeJsonAtomic(this.presetsPath, starters);
       return starters;
     }
-    return Array.isArray(parsed)
-      ? parsed.filter(isPlainObject).map((p) => normalizeStoredPreset(p))
-      : [];
+    if (!Array.isArray(parsed)) return [];
+    const seenIds = new Set<string>();
+    const normalized: VoicePreset[] = [];
+    let dirty = false;
+    for (const entry of parsed) {
+      if (!isPlainObject(entry)) {
+        dirty = true;
+        continue;
+      }
+      const hadValidId = isValidSafeId(entry.id);
+      const preset = normalizeStoredPreset(entry);
+      if (!hadValidId) {
+        dirty = true;
+      }
+      if (seenIds.has(preset.id)) {
+        preset.id = sanitizePresetId(null, seenIds);
+        dirty = true;
+      }
+      seenIds.add(preset.id);
+      normalized.push(preset);
+    }
+    if (dirty) {
+      await writeJsonAtomic(this.presetsPath, normalized);
+    }
+    return normalized;
   }
 
   private async readTakesUnlocked(): Promise<TakeRecord[]> {
@@ -502,10 +532,20 @@ export class LocalStore {
       return [];
     }
     if (!Array.isArray(parsed)) return [];
+    const seenIds = new Set<string>();
     const normalized: TakeRecord[] = [];
+    let dirty = false;
     for (const item of parsed) {
       const take = normalizeStoredTake(item);
-      if (take) normalized.push(take);
+      if (!take || seenIds.has(take.id)) {
+        dirty = true;
+        continue;
+      }
+      seenIds.add(take.id);
+      normalized.push(take);
+    }
+    if (dirty) {
+      await writeJsonAtomic(this.historyPath, normalized);
     }
     return normalized;
   }

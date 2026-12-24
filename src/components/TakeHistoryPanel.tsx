@@ -49,11 +49,12 @@ export function TakeHistoryPanel({
 }: TakeHistoryPanelProps) {
   const [scope, setScope] = useState<'all' | 'preset'>('all');
   const [query, setQuery] = useState('');
+  const effectiveScope = activePresetId ? scope : 'all';
 
   const filteredTakes = useMemo(() => {
     const q = query.trim().toLowerCase();
     return takes.filter((take) => {
-      if (scope === 'preset' && activePresetId && take.presetId !== activePresetId) {
+      if (effectiveScope === 'preset' && activePresetId && take.presetId !== activePresetId) {
         return false;
       }
       if (!q) return true;
@@ -63,7 +64,7 @@ export function TakeHistoryPanel({
         take.voiceSummary.toLowerCase().includes(q)
       );
     });
-  }, [takes, scope, activePresetId, query]);
+  }, [takes, effectiveScope, activePresetId, query]);
 
   if (takes.length === 0) {
     return (
@@ -81,14 +82,14 @@ export function TakeHistoryPanel({
             <div className="mini-segmented" role="group" aria-label="履歴フィルタ">
               <button
                 type="button"
-                className={scope === 'all' ? 'active' : ''}
+                className={effectiveScope === 'all' ? 'active' : ''}
                 onClick={() => setScope('all')}
               >
                 すべて
               </button>
               <button
                 type="button"
-                className={scope === 'preset' ? 'active' : ''}
+                className={effectiveScope === 'preset' ? 'active' : ''}
                 onClick={() => setScope('preset')}
               >
                 このプリセット

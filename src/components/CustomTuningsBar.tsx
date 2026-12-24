@@ -154,6 +154,7 @@ export function CustomTuningsBar({
             autoFocus
             onChange={(e) => setNewName(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (e.key === 'Enter') {
                 e.preventDefault();
                 handleCreate();
@@ -253,6 +254,7 @@ export function CustomTuningsBar({
                     value={renameText}
                     onChange={(e) => setRenameText(e.target.value)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         commitRename();

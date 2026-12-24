@@ -111,7 +111,10 @@ export function createCustomTuningFromDraft(
     },
   };
   if (includeAdvanced) {
-    profile.temperature = Number(Math.max(0, Math.min(2, draft.temperature)).toFixed(2));
+    const safeTemp = Number.isFinite(draft.temperature)
+      ? Math.max(0, Math.min(2, draft.temperature))
+      : 0.7;
+    profile.temperature = Number(safeTemp.toFixed(2));
     profile.useTemperature = draft.useTemperature;
     profile.useManualStyleOverride = draft.useManualStyleOverride;
     profile.manualStyleOverride = draft.manualStyleOverride;
@@ -145,11 +148,14 @@ export function tuningMatchesDraft(
   ) {
     return false;
   }
-  if (
-    tuning.temperature !== undefined &&
-    Number(tuning.temperature.toFixed(2)) !== Number(draft.temperature.toFixed(2))
-  ) {
-    return false;
+  if (tuning.temperature !== undefined) {
+    if (
+      !Number.isFinite(tuning.temperature) ||
+      !Number.isFinite(draft.temperature) ||
+      Number(tuning.temperature.toFixed(2)) !== Number(draft.temperature.toFixed(2))
+    ) {
+      return false;
+    }
   }
   if (tuning.useTemperature !== undefined && tuning.useTemperature !== draft.useTemperature) {
     return false;

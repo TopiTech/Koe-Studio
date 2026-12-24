@@ -68,12 +68,14 @@ export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
       return DEFAULT_TTS_MODELS;
     }
 
-    const data = (await res.json()) as {
-      models?: Array<{ name?: string; displayName?: string; description?: string }>;
-    };
+    const parsedModels: unknown = await res.json();
+    const rawModels =
+      isPlainObject(parsedModels) && Array.isArray(parsedModels.models)
+        ? parsedModels.models.filter(isPlainObject)
+        : [];
     const liveIds = new Set(
-      (data.models || [])
-        .map((m) => (m.name || '').replace(/^models\//, ''))
+      rawModels
+        .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
         .filter((id) => /tts/i.test(id))
     );
 
@@ -91,15 +93,18 @@ export async function listAvailableTtsModels(): Promise<TtsModelOption[]> {
       }
     }
 
-    for (const raw of data.models || []) {
-      const id = (raw.name || '').replace(/^models\//, '');
+    for (const raw of rawModels) {
+      const id = typeof raw.name === 'string' ? raw.name.replace(/^models\//, '') : '';
       if (/tts/i.test(id) && !seen.has(id)) {
         seen.add(id);
         merged.push({
           id,
-          displayName: raw.displayName || id,
+          displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : id,
           badge: 'TTS',
-          description: raw.description || 'Gemini TTS model',
+          description:
+            typeof raw.description === 'string' && raw.description
+              ? raw.description
+              : 'Gemini TTS model',
           family: id.includes('3.8')
             ? 'gemini-3.8'
             : id.includes('3.1')
@@ -185,33 +190,21 @@ function parseDurationStringMs(value: unknown): number | undefined {
   return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined;
 }
 
-interface RawGeminiErrorBody {
-  error?: {
-    code?: number;
-    message?: string;
-    status?: string;
-    details?: Array<{
-      retryDelay?: string;
-      violations?: Array<{
-        quotaId?: string;
-        quotaMetric?: string;
-        description?: string;
-      }>;
-    }>;
-  };
-}
-
 export function parseGeminiErrorResponse(
   status: number,
   retryAfterHeader: string | null,
   json: unknown
 ): GeminiApiError {
-  const body = (isPlainObject(json) ? json : {}) as RawGeminiErrorBody;
-  const apiMsg = body.error?.message || `HTTP ${status}`;
-  const apiStatus = body.error?.status;
+  const body = isPlainObject(json) ? json : {};
+  const errorObj = isPlainObject(body.error) ? body.error : null;
+  const apiMsg =
+    typeof errorObj?.message === 'string' && errorObj.message.trim()
+      ? errorObj.message
+      : `HTTP ${status}`;
+  const apiStatus = typeof errorObj?.status === 'string' ? errorObj.status : undefined;
 
   let retryAfterMs = parseRetryAfterHeader(retryAfterHeader);
-  const details = Array.isArray(body.error?.details) ? body.error.details : [];
+  const details = Array.isArray(errorObj?.details) ? errorObj.details : [];
   let isRpd = false;
 
   const rpdPattern = /perday|per_day|per day|daily|\brpd\b/i;
@@ -220,13 +213,18 @@ export function parseGeminiErrorResponse(
   }
 
   for (const detail of details) {
-    const delayMs = parseDurationStringMs(detail?.retryDelay);
+    if (!isPlainObject(detail)) continue;
+    const delayMs = parseDurationStringMs(detail.retryDelay);
     if (delayMs !== undefined) {
       retryAfterMs = retryAfterMs !== undefined ? Math.max(retryAfterMs, delayMs) : delayMs;
     }
-    if (Array.isArray(detail?.violations)) {
+    if (Array.isArray(detail.violations)) {
       for (const v of detail.violations) {
-        const combined = `${v.quotaId || ''} ${v.quotaMetric || ''} ${v.description || ''}`;
+        if (!isPlainObject(v)) continue;
+        const quotaId = typeof v.quotaId === 'string' ? v.quotaId : '';
+        const quotaMetric = typeof v.quotaMetric === 'string' ? v.quotaMetric : '';
+        const description = typeof v.description === 'string' ? v.description : '';
+        const combined = `${quotaId} ${quotaMetric} ${description}`;
         if (rpdPattern.test(combined)) {
           isRpd = true;
         }
@@ -303,27 +301,13 @@ export async function generateGeminiTts(
     ? AbortSignal.any([options.signal, timeoutController.signal])
     : timeoutController.signal;
 
-  type GenerateJson = {
-    error?: { code?: number; message?: string; status?: string };
-    promptFeedback?: { blockReason?: string; blockReasonMessage?: string };
-    candidates?: Array<{
-      finishReason?: string;
-      content?: {
-        parts?: Array<{
-          inlineData?: { mimeType?: string; data?: string };
-          text?: string;
-        }>;
-      };
-    }>;
-  };
-
   const generationConfig: Record<string, unknown> = { ...payload.generationConfig };
   if (seedUnsupportedModels.has(req.model)) {
     delete generationConfig.seed;
   }
 
   let response: Response | null = null;
-  let json: GenerateJson = {};
+  let json: Record<string, unknown> = {};
   let latencyMs = 0;
 
   try {
@@ -352,7 +336,7 @@ export async function generateGeminiTts(
           }
           return {};
         });
-        json = isPlainObject(parsedJson) ? (parsedJson as GenerateJson) : {};
+        json = isPlainObject(parsedJson) ? parsedJson : {};
       } catch (err) {
         if (options?.signal?.aborted) {
           const abortErr = new Error('処理が中断されました。');
@@ -403,11 +387,39 @@ export async function generateGeminiTts(
     });
   }
 
-  const parts = json.candidates?.[0]?.content?.parts || [];
-  const audioPart = parts.find((p) => typeof p.inlineData?.data === 'string' && p.inlineData.data.length > 0);
-  if (!audioPart?.inlineData?.data) {
-    const finishReason = json.candidates?.[0]?.finishReason;
-    const rawBlockReason = json.promptFeedback?.blockReason;
+  const firstCandidate =
+    Array.isArray(json.candidates) && isPlainObject(json.candidates[0])
+      ? json.candidates[0]
+      : undefined;
+  const contentObj = isPlainObject(firstCandidate?.content) ? firstCandidate.content : undefined;
+  const parts = Array.isArray(contentObj?.parts) ? contentObj.parts.filter(isPlainObject) : [];
+  const audioCandidates = parts.filter((p) => {
+    const inlineData = isPlainObject(p.inlineData) ? p.inlineData : undefined;
+    return typeof inlineData?.data === 'string' && inlineData.data.length > 0;
+  });
+  const audioPart = audioCandidates.find((p) => {
+    const inlineData = isPlainObject(p.inlineData) ? p.inlineData : undefined;
+    const mt = inlineData?.mimeType;
+    return typeof mt !== 'string' || !mt.trim() || /^audio\//i.test(mt.trim());
+  });
+  const fallbackNonAudioPart = audioPart ? undefined : audioCandidates[0];
+  const chosenInlineData = isPlainObject(audioPart?.inlineData) ? audioPart.inlineData : undefined;
+  if (!chosenInlineData || typeof chosenInlineData.data !== 'string') {
+    if (fallbackNonAudioPart) {
+      const badInline = isPlainObject(fallbackNonAudioPart.inlineData)
+        ? fallbackNonAudioPart.inlineData
+        : undefined;
+      const badMime = typeof badInline?.mimeType === 'string' ? badInline.mimeType : 'unknown';
+      throw new GeminiApiError(
+        `音声以外のデータが返却されました (${badMime})。プロンプトやモデル設定を確認してください。`,
+        { status: 502, retryable: true }
+      );
+    }
+    const finishReason =
+      typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : undefined;
+    const promptFeedback = isPlainObject(json.promptFeedback) ? json.promptFeedback : undefined;
+    const rawBlockReason =
+      typeof promptFeedback?.blockReason === 'string' ? promptFeedback.blockReason : undefined;
     const blockReason =
       rawBlockReason && rawBlockReason !== 'BLOCK_REASON_UNSPECIFIED' ? rawBlockReason : undefined;
     const blockedByFinish =
@@ -426,14 +438,15 @@ export async function generateGeminiTts(
     );
   }
 
-  const rawBytes = Buffer.from(audioPart.inlineData.data, 'base64');
+  const mimeType = typeof chosenInlineData.mimeType === 'string' ? chosenInlineData.mimeType : undefined;
+  const rawBytes = Buffer.from(chosenInlineData.data, 'base64');
   if (rawBytes.length === 0) {
     throw new GeminiApiError('空の音声データが返却されました。再試行してください。', {
       status: 502,
       retryable: true,
     });
   }
-  const wav = normalizeGeminiAudioToWav(rawBytes, audioPart.inlineData.mimeType);
+  const wav = normalizeGeminiAudioToWav(rawBytes, mimeType);
 
   return {
     wav,
@@ -443,32 +456,35 @@ export async function generateGeminiTts(
   };
 }
 
-interface RawApiVoice {
-  id?: string;
-  type?: string;
-  display_name?: string;
-  language_code?: string;
-  model?: string;
-  expire_time?: string;
-  prompted?: {
-    input?: string;
-    base_voice?: string;
-  };
-  sample_audio?: {
-    mime_type?: string;
-    data?: string;
-  };
-}
+function mapCustomVoice(raw: Record<string, unknown>): CustomVoiceInfo {
+  const prompted = isPlainObject(raw.prompted) ? raw.prompted : undefined;
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const displayName =
+    typeof raw.display_name === 'string' && raw.display_name.trim()
+      ? raw.display_name
+      : id || 'カスタムボイス';
+  const prompt = typeof prompted?.input === 'string' ? prompted.input : '';
+  const languageCode =
+    typeof raw.language_code === 'string' && raw.language_code.trim()
+      ? raw.language_code
+      : 'ja-JP';
+  const rawModel =
+    typeof raw.model === 'string' && raw.model.trim() ? raw.model : 'gemini-3.8-flash-tts';
+  const baseVoice =
+    typeof prompted?.base_voice === 'string' && prompted.base_voice.trim()
+      ? prompted.base_voice
+      : undefined;
+  const expireTime =
+    typeof raw.expire_time === 'string' && raw.expire_time.trim() ? raw.expire_time : undefined;
 
-function mapCustomVoice(raw: RawApiVoice): CustomVoiceInfo {
   return {
-    id: raw.id || '',
-    displayName: raw.display_name || raw.id || 'カスタムボイス',
-    prompt: raw.prompted?.input || '',
-    languageCode: raw.language_code || 'ja-JP',
-    model: (raw.model || 'gemini-3.8-flash-tts').replace(/^models\//, ''),
-    baseVoice: raw.prompted?.base_voice || undefined,
-    expireTime: raw.expire_time || undefined,
+    id,
+    displayName,
+    prompt,
+    languageCode,
+    model: rawModel.replace(/^models\//, ''),
+    baseVoice,
+    expireTime,
   };
 }
 
@@ -510,10 +526,17 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
     throw parseGeminiErrorResponse(res.status, res.headers.get('retry-after'), parsed);
   }
 
-  const data = isPlainObject(parsed) ? (parsed as { voices?: RawApiVoice[] }) : {};
-  return (Array.isArray(data.voices) ? data.voices : [])
-    .filter((v) => v.id && (v.type === 'prompted' || v.id.startsWith('voice_')))
-    .map(mapCustomVoice);
+  const data = isPlainObject(parsed) ? (parsed as { voices?: unknown }) : {};
+  const voices = Array.isArray(data.voices) ? data.voices : [];
+  return voices
+    .filter(isPlainObject)
+    .filter(
+      (v) =>
+        typeof v.id === 'string' &&
+        v.id.length > 0 &&
+        (v.type === 'prompted' || v.id.startsWith('voice_'))
+    )
+    .map((v) => mapCustomVoice(v));
 }
 
 export async function createDesignedVoice(
@@ -553,7 +576,7 @@ export async function createDesignedVoice(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90000);
   let res: Response;
-  let data: RawApiVoice & { error?: { message?: string } };
+  let data: Record<string, unknown>;
   try {
     res = await fetch(`${GEMINI_API_BASE}/voices`, {
       method: 'POST',
@@ -585,7 +608,7 @@ export async function createDesignedVoice(
       }
       return {};
     });
-    data = isPlainObject(parsedDesign) ? (parsedDesign as typeof data) : {};
+    data = isPlainObject(parsedDesign) ? parsedDesign : {};
   } catch (err) {
     if (isAbortError(err)) {
       throw new GeminiApiError('Voice Design API の応答がタイムアウトしました（90秒）。', {
@@ -613,10 +636,13 @@ export async function createDesignedVoice(
     });
   }
   let sampleAudioUrl: string | undefined;
-  if (typeof data.sample_audio?.data === 'string' && data.sample_audio.data.length > 0) {
-    const raw = Buffer.from(data.sample_audio.data, 'base64');
+  const sampleAudio = isPlainObject(data.sample_audio) ? data.sample_audio : undefined;
+  const sampleMime = typeof sampleAudio?.mime_type === 'string' ? sampleAudio.mime_type : undefined;
+  const sampleMimeValid = !sampleMime || !sampleMime.trim() || /^audio\//i.test(sampleMime.trim());
+  if (sampleMimeValid && typeof sampleAudio?.data === 'string' && sampleAudio.data.length > 0) {
+    const raw = Buffer.from(sampleAudio.data, 'base64');
     if (raw.length > 0) {
-      const wav = normalizeGeminiAudioToWav(raw, data.sample_audio.mime_type);
+      const wav = normalizeGeminiAudioToWav(raw, sampleMime);
       sampleAudioUrl = `data:audio/wav;base64,${wav.buffer.toString('base64')}`;
     }
   }

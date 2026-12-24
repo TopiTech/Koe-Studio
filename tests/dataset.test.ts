@@ -117,6 +117,11 @@ describe('ITA corpus & custom corpus parsing', () => {
     const crAndCase = parseCustomCorpusLines('A01:最初\ra01:小文字衝突\rB01:三行目');
     expect(crAndCase.map((e) => e.id)).toEqual(['A01', 'a01_2', 'B01']);
     expect(crAndCase.map((e) => e.text)).toEqual(['最初', '小文字衝突', '三行目']);
+
+    // Embedded BOM from concatenated .txt files is stripped per line
+    const embeddedBom = parseCustomCorpusLines('A01:一行目\n\uFEFFB01:二行目\n\uFEFF# コメント');
+    expect(embeddedBom.map((e) => e.id)).toEqual(['A01', 'B01']);
+    expect(embeddedBom.map((e) => e.text)).toEqual(['一行目', '二行目']);
   });
 });
 
@@ -480,6 +485,9 @@ describe('zip writer', () => {
     ).rejects.toThrow();
     await expect(
       createZipBuffer([{ name: '/abs.txt', data: Buffer.from('x') }])
+    ).rejects.toThrow();
+    await expect(
+      createZipBuffer([{ name: 'C:/windows/system.txt', data: Buffer.from('x') }])
     ).rejects.toThrow();
     await expect(
       createZipBuffer([{ name: 'bad\x00name.txt', data: Buffer.from('x') }])
@@ -1057,6 +1065,12 @@ describe('DatasetJobManager', () => {
     // before streamDatasetZip starts (the TOCTOU window this guard closes).
     await expect(manager.deleteJob(job.id)).rejects.toMatchObject({ status: 409 });
 
+    // Releasing an unstreamed preparation is idempotent and frees the slot cleanly
+    const tempPrepared = await manager.prepareDatasetZip(job.id, { formats: ['sbv2'] });
+    manager.releaseDatasetZip(tempPrepared);
+    manager.releaseDatasetZip(tempPrepared);
+    await expect(manager.deleteJob(job.id)).rejects.toMatchObject({ status: 409 });
+
     const { Writable } = await import('node:stream');
     const gate: { release: (() => void) | null } = { release: null };
     let enteredWriteResolve: (() => void) | null = null;
@@ -1099,34 +1113,65 @@ describe('DatasetJobManager', () => {
       path.join(jobDir, 'job.json'),
       JSON.stringify({
         id: jobId,
-        createdAt: '2026-01-01T00:00:00.000Z',
-        updatedAt: '2026-01-01T00:00:00.000Z',
-        status: 'paused',
+        createdAt: 'not-a-date',
+        updatedAt: 'also-bad',
+        status: 'unknown-status',
         anchorFingerprint: { version: 1, bandEnergies: 'broken' },
         preset: {
-          id: 'p1',
-          name: 'Broken',
-          model: 'gemini-3.8-flash-tts',
-          mode: 'single',
-          voiceName: 'Kore',
-          temperature: 0.5,
-          useTemperature: true,
+          id: 123,
+          name: '  ',
+          model: '',
+          mode: 'multi',
+          voiceName: '',
+          temperature: 9,
+          useTemperature: 'yes',
           controls: { pace: 99 },
-          useManualStyleOverride: false,
-          manualStyleOverride: '',
-          compiledStyle: '',
+          useManualStyleOverride: 'no',
+          manualStyleOverride: 42,
+          compiledStyle: null,
         },
         options: {
           speakerSlug: '../bad',
           formats: ['sbv2', 'invalid-fmt'],
-          corpusPreset: 'custom',
+          corpusPreset: 'invalid-corpus',
+          temperatureOverride: 9,
+          stabilityCandidates: 99,
           concurrency: 99,
           minIntervalMs: -50,
           sbv2SampleRate: 99999,
           rvcSampleRate: 99999,
           maxQualityRetries: 99,
         },
-        utterances: [{ id: 'U1', subset: 'custom', text: 'テスト', status: 'pending', attempts: 0, flags: [] }],
+        utterances: [
+          {
+            id: 'U1',
+            subset: 'bogus',
+            text: 'テスト',
+            status: 'done',
+            attempts: -3,
+            durationSec: '1.5',
+            latencyMs: -10,
+            flags: [],
+          },
+          { id: 'u1', subset: 'custom', text: '重複', status: 'pending', attempts: 0, flags: [] },
+        ],
+      }),
+      'utf8'
+    );
+
+    // Mismatched directory name vs job.id must be ignored
+    const mismatchDir = path.join(tmp, 'data', 'datasets', 'ds-dir-a');
+    await fs.mkdir(mismatchDir, { recursive: true });
+    await fs.writeFile(
+      path.join(mismatchDir, 'job.json'),
+      JSON.stringify({
+        id: 'ds-1-corrupt',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        status: 'completed',
+        preset: { name: 'ShouldBeIgnored' },
+        options: {},
+        utterances: [],
       }),
       'utf8'
     );
@@ -1135,17 +1180,93 @@ describe('DatasetJobManager', () => {
     await manager.initialize();
     const loaded = manager.getJob(jobId);
     expect(loaded).not.toBeNull();
+    expect(loaded?.status).toBe('paused');
+    expect(Number.isNaN(Date.parse(loaded?.createdAt ?? ''))).toBe(false);
+    expect(loaded?.preset.id).toBe('');
+    expect(loaded?.preset.name).toBe('保存済みジョブ');
+    expect(loaded?.preset.model).toBe('gemini-3.8-flash-tts');
+    expect(loaded?.preset.mode).toBe('single');
+    expect(loaded?.preset.voiceName).toBe('Kore');
+    expect(loaded?.preset.temperature).toBe(2);
+    expect(loaded?.preset.useTemperature).toBe(true);
     expect(loaded?.anchorFingerprint).toBeNull();
     expect(loaded?.preset.controls.pace).toBe(2);
     expect(loaded?.preset.controls.emotions).toEqual(['calm']);
     expect(loaded?.options.formats).toEqual(['sbv2']);
+    expect(loaded?.options.corpusPreset).toBe('custom');
+    expect(loaded?.options.temperatureOverride).toBe(2);
+    expect(loaded?.options.stabilityCandidates).toBe(4);
     expect(loaded?.options.concurrency).toBe(3);
     expect(loaded?.options.minIntervalMs).toBe(0);
     expect(loaded?.options.sbv2SampleRate).toBe(24000);
     expect(loaded?.options.rvcSampleRate).toBe(24000);
+    expect(loaded?.utterances).toHaveLength(1);
+    expect(loaded?.utterances[0].subset).toBe('custom');
+    expect(loaded?.utterances[0].attempts).toBe(0);
+    expect(loaded?.utterances[0].durationSec).toBeUndefined();
+    expect(loaded?.utterances[0].latencyMs).toBeUndefined();
+    expect(loaded?.stats.totalDurationSec).toBe(0);
+    expect(manager.getJob('ds-dir-a')).toBeNull();
 
     const files = await fs.readdir(jobDir);
     expect(files.some((f) => f.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('preserves job.lastError set by an aborting sibling worker during parallel execution', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-job-lasterr-'));
+    tempDirs.push(tmp);
+    const store = new LocalStore(tmp);
+    const preset = await store.createPreset({ name: 'Parallel', mode: 'single', voiceName: 'Kore' });
+
+    let finishFirst: (() => void) | null = null;
+    let firstStartedResolve: (() => void) | null = null;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    let callCount = 0;
+
+    const manager = new DatasetJobManager(tmp, store, {
+      sleep: async () => undefined,
+      generate: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          firstStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            finishFirst = resolve;
+          });
+          return {
+            wav: {
+              buffer: makeSineWav({ durationSec: 1.0, amplitude: 12000 }),
+              durationSec: 1.0,
+              sampleRate: 24000,
+              channels: 1,
+              bitDepth: 16,
+            },
+            compiledStyle: 'natural',
+            latencyMs: 10,
+          };
+        }
+        await firstStarted;
+        queueMicrotask(() => finishFirst?.());
+        throw new GeminiApiError('Daily quota exhausted', {
+          status: 429,
+          retryable: false,
+          quotaKind: 'rpd',
+        });
+      },
+    });
+
+    const created = await manager.createJob({
+      presetId: preset.id,
+      formats: ['sbv2'],
+      corpusPreset: 'custom',
+      customText: '並列一文目\n並列二文目',
+      concurrency: 2,
+      minIntervalMs: 0,
+    });
+    const finished = await manager.waitForJob(created.id);
+    expect(finished?.status).toBe('paused');
+    expect(finished?.lastError).toContain('Daily quota exhausted');
   });
 });
 
@@ -1418,25 +1539,48 @@ describe('API integration (/api/datasets)', () => {
       });
       expect(localOriginRes.status).toBe(200);
 
-      // Non-loopback Host header is rejected with 403 (DNS rebinding guard)
-      const badHostStatus = await new Promise<number>((resolve, reject) => {
-        const req = http.request(
-          {
-            hostname: '127.0.0.1',
-            port,
-            path: '/api/health',
-            method: 'GET',
-            headers: { Host: 'attacker.example' },
-          },
-          (res) => {
-            res.resume();
-            resolve(res.statusCode ?? 0);
-          }
-        );
-        req.on('error', reject);
-        req.end();
+      // Non-loopback Host header and userinfo spoof are rejected with 403 (DNS rebinding guard)
+      const sendRawHost = (host: string) =>
+        new Promise<number>((resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port,
+              path: '/api/health',
+              method: 'GET',
+              headers: { Host: host },
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+      expect(await sendRawHost('attacker.example')).toBe(403);
+      expect(await sendRawHost('evil.example@localhost:3456')).toBe(403);
+
+      // Non-http(s) Origin protocol is rejected with 403
+      const fileOriginRes = await fetch(`${baseUrl}/api/datasets/${job.id}/cancel`, {
+        method: 'POST',
+        headers: { Origin: 'file://localhost/evil.html' },
       });
-      expect(badHostStatus).toBe(403);
+      expect(fileOriginRes.status).toBe(403);
+
+      // Missing audio file returns JSON 404 without immutable cache or audio/wav Content-Type
+      const missingAudioRes = await fetch(`${baseUrl}/api/audio/take-nonexistent.wav`);
+      expect(missingAudioRes.status).toBe(404);
+      expect(missingAudioRes.headers.get('content-type')).toContain('application/json');
+      expect(missingAudioRes.headers.get('cache-control') ?? '').not.toContain('immutable');
+
+      // sendAudioFile error callback clears Content-Type and Cache-Control when sendFile fails
+      const dirAsWav = path.join(tmp, 'data', 'audio', 'take-is-dir.wav');
+      await fs.mkdir(dirAsWav, { recursive: true });
+      const sendErrRes = await fetch(`${baseUrl}/api/audio/take-is-dir.wav`);
+      expect(sendErrRes.status).toBe(500);
+      expect(sendErrRes.headers.get('content-type')).toContain('application/json');
+      expect(sendErrRes.headers.get('cache-control') ?? '').not.toContain('immutable');
     } finally {
       await app.locals.datasetManager.shutdown();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -62,12 +62,16 @@ function cloneFingerprint(fp: VoiceFingerprint | null | undefined): VoiceFingerp
   return { ...fp, bandEnergies: [...fp.bandEnergies] };
 }
 
+function isFatalQuotaOrAuthError(err: unknown): err is GeminiApiError {
+  return (
+    err instanceof GeminiApiError &&
+    (err.quotaKind === 'rpd' || err.status === 401 || err.status === 403)
+  );
+}
+
 function pickPrioritizedError(errors: unknown[]): Error {
   for (const err of errors) {
-    if (
-      err instanceof GeminiApiError &&
-      (err.quotaKind === 'rpd' || err.status === 401 || err.status === 403)
-    ) {
+    if (isFatalQuotaOrAuthError(err)) {
       return err;
     }
   }
@@ -263,15 +267,27 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       buildCandidateRequest(req, seed, runtime.temperature as number)
     );
 
+    const batchController = new AbortController();
+    const candidateSignal = genOptions?.signal
+      ? AbortSignal.any([genOptions.signal, batchController.signal])
+      : batchController.signal;
+
     const settled = await Promise.allSettled(
       requests.map(async (candidateReq, index) => {
         if (index > 0 && genOptions?.acquireSlot) {
-          await genOptions.acquireSlot(genOptions.signal);
+          await genOptions.acquireSlot(candidateSignal);
         }
-        if (genOptions?.signal?.aborted) {
+        if (candidateSignal.aborted) {
           throw abortError();
         }
-        return generate(candidateReq, { signal: genOptions?.signal });
+        try {
+          return await generate(candidateReq, { signal: candidateSignal });
+        } catch (err) {
+          if (isFatalQuotaOrAuthError(err)) {
+            batchController.abort();
+          }
+          throw err;
+        }
       })
     );
 
@@ -300,7 +316,8 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
         try {
           mastered = masterVoiceConsistency(result.wav.buffer);
           wavBuffer = mastered.wav.buffer;
-        } catch {
+        } catch (err) {
+          console.warn('Voice mastering failed; falling back to raw WAV:', err);
           mastered = null;
           wavBuffer = result.wav.buffer;
         }
@@ -308,7 +325,8 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       let fingerprint: VoiceFingerprint;
       try {
         fingerprint = computeVoiceFingerprint(wavBuffer);
-      } catch {
+      } catch (err) {
+        console.warn('Voice fingerprint computation failed; falling back to empty fingerprint:', err);
         fingerprint = {
           ...emptyFingerprint(),
           durationSec: result.wav.durationSec,
@@ -368,7 +386,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       stability,
     };
 
-    if (cacheKey) {
+    if (cacheKey && stability.candidatesSucceeded === candidateCount) {
       cacheSet(cacheKey, finalResult);
     }
 

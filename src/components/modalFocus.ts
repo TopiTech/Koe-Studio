@@ -44,6 +44,9 @@ export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
       const items = focusables();
       if (items.length === 0) {
         event.preventDefault();
+        if (!container.hasAttribute('tabindex')) {
+          container.setAttribute('tabindex', '-1');
+        }
         container.focus();
         return;
       }

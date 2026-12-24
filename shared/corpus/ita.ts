@@ -514,7 +514,7 @@ export function parseCustomCorpusLines(raw: string, existingIds?: Set<string>): 
   let autoIndex = 1;
 
   for (const line of lines) {
-    const trimmed = line.trim();
+    const trimmed = line.replace(/^\uFEFF/, '').trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
     const match = trimmed.match(/^([A-Za-z0-9_-]+)[:\t](.+)$/);

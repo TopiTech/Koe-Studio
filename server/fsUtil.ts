@@ -85,7 +85,8 @@ export async function cleanupOrphanedTempFiles(dir: string): Promise<number> {
  * silently destroying the user's raw bytes.
  */
 export async function quarantineCorruptFile(filePath: string): Promise<string | null> {
-  const backupPath = `${filePath}.corrupt.${Date.now()}`;
+  const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const backupPath = `${filePath}.corrupt.${suffix}`;
   try {
     await fs.rename(filePath, backupPath);
     return backupPath;

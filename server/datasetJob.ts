@@ -34,6 +34,7 @@ import type {
   DatasetJobDetail,
   DatasetJobOptions,
   DatasetJobStats,
+  DatasetJobStatus,
   DatasetJobSummary,
   DatasetPresetSnapshot,
   DatasetUtterance,
@@ -226,11 +227,26 @@ function isDatasetJobDetail(value: unknown): value is DatasetJobDetail {
   );
 }
 
+const VALID_JOB_STATUSES = new Set<DatasetJobStatus>([
+  'queued',
+  'running',
+  'paused',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+
 const VALID_UTTERANCE_STATUSES = new Set<DatasetUtterance['status']>([
   'pending',
   'running',
   'done',
   'failed',
+]);
+
+const VALID_UTTERANCE_SUBSETS = new Set<DatasetUtterance['subset']>([
+  'emotion',
+  'recitation',
+  'custom',
 ]);
 
 const VALID_QUALITY_FLAGS = new Set<DatasetUtterance['flags'][number]>([
@@ -242,6 +258,21 @@ const VALID_QUALITY_FLAGS = new Set<DatasetUtterance['flags'][number]>([
 
 function normalizeLoadedJob(job: DatasetJobDetail): boolean {
   let dirty = false;
+  const fallbackNow = new Date().toISOString();
+  if (typeof job.createdAt !== 'string' || Number.isNaN(Date.parse(job.createdAt))) {
+    job.createdAt = fallbackNow;
+    dirty = true;
+  }
+  if (typeof job.updatedAt !== 'string' || Number.isNaN(Date.parse(job.updatedAt))) {
+    job.updatedAt = job.createdAt;
+    dirty = true;
+  }
+  if (!VALID_JOB_STATUSES.has(job.status)) {
+    job.status = 'paused';
+    job.pauseReason =
+      'ジョブ状態が不正だったため一時停止として復元しました。内容を確認してから再開してください。';
+    dirty = true;
+  }
   if (!Array.isArray(job.options.formats)) {
     job.options.formats = [];
     dirty = true;
@@ -251,6 +282,41 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
     );
     if (validFormats.length !== job.options.formats.length) {
       job.options.formats = validFormats;
+      dirty = true;
+    }
+  }
+  if (
+    typeof job.options.corpusPreset !== 'string' ||
+    !isValidCorpusPresetId(job.options.corpusPreset)
+  ) {
+    job.options.corpusPreset = 'custom';
+    dirty = true;
+  }
+  if (
+    job.options.temperatureOverride !== undefined &&
+    job.options.temperatureOverride !== null
+  ) {
+    const rawOverride = job.options.temperatureOverride;
+    const safeOverride =
+      typeof rawOverride === 'number' && Number.isFinite(rawOverride)
+        ? Math.max(0, Math.min(2, Number(rawOverride.toFixed(2))))
+        : null;
+    if (safeOverride !== rawOverride) {
+      job.options.temperatureOverride = safeOverride;
+      dirty = true;
+    }
+  }
+  if (
+    job.options.stabilityCandidates !== undefined &&
+    job.options.stabilityCandidates !== null
+  ) {
+    const rawCandidates = job.options.stabilityCandidates;
+    const safeCandidates =
+      typeof rawCandidates === 'number' && Number.isFinite(rawCandidates)
+        ? Math.max(1, Math.min(MAX_STABILITY_CANDIDATES, Math.floor(rawCandidates)))
+        : null;
+    if (safeCandidates !== rawCandidates) {
+      job.options.stabilityCandidates = safeCandidates;
       dirty = true;
     }
   }
@@ -301,6 +367,51 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
     dirty = true;
   }
 
+  if (typeof job.preset.id !== 'string') {
+    job.preset.id = '';
+    dirty = true;
+  }
+  if (typeof job.preset.name !== 'string' || !job.preset.name.trim()) {
+    job.preset.name = '保存済みジョブ';
+    dirty = true;
+  }
+  if (typeof job.preset.model !== 'string' || !job.preset.model.trim()) {
+    job.preset.model = 'gemini-3.8-flash-tts';
+    dirty = true;
+  }
+  if (job.preset.mode !== 'single') {
+    job.preset.mode = 'single';
+    dirty = true;
+  }
+  if (typeof job.preset.voiceName !== 'string' || !job.preset.voiceName.trim()) {
+    job.preset.voiceName = 'Kore';
+    dirty = true;
+  }
+  const safePresetTemp =
+    typeof job.preset.temperature === 'number' && Number.isFinite(job.preset.temperature)
+      ? Math.max(0, Math.min(2, Number(job.preset.temperature.toFixed(2))))
+      : 0.7;
+  if (job.preset.temperature !== safePresetTemp) {
+    job.preset.temperature = safePresetTemp;
+    dirty = true;
+  }
+  if (typeof job.preset.useTemperature !== 'boolean') {
+    job.preset.useTemperature = true;
+    dirty = true;
+  }
+  if (typeof job.preset.useManualStyleOverride !== 'boolean') {
+    job.preset.useManualStyleOverride = false;
+    dirty = true;
+  }
+  if (typeof job.preset.manualStyleOverride !== 'string') {
+    job.preset.manualStyleOverride = '';
+    dirty = true;
+  }
+  if (typeof job.preset.compiledStyle !== 'string') {
+    job.preset.compiledStyle = '';
+    dirty = true;
+  }
+
   const rawControls = isPlainObject(job.preset.controls) ? job.preset.controls : null;
   const normalizedControls = {
     pace:
@@ -334,12 +445,16 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
         ? rawControls.customStyle
         : DEFAULT_CONTROLS.customStyle,
   };
-  if (!rawControls || !Array.isArray(rawControls.emotions)) {
+  if (JSON.stringify(rawControls) !== JSON.stringify(normalizedControls)) {
     dirty = true;
   }
   job.preset.controls = normalizedControls;
 
-  const normalizedStability = sanitizeStability(job.preset.stability);
+  const rawStability = job.preset.stability;
+  const normalizedStability = sanitizeStability(rawStability);
+  if (JSON.stringify(rawStability) !== JSON.stringify(normalizedStability)) {
+    dirty = true;
+  }
   job.preset.stability = normalizedStability;
 
   if (job.anchorFingerprint !== undefined && job.anchorFingerprint !== null) {
@@ -349,6 +464,7 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
     }
   }
 
+  const seenUtteranceIds = new Set<string>();
   const normalizedUtterances: DatasetUtterance[] = [];
   for (const raw of job.utterances) {
     if (
@@ -360,18 +476,90 @@ function normalizeLoadedJob(job: DatasetJobDetail): boolean {
       dirty = true;
       continue;
     }
+    const lowerId = raw.id.toLowerCase();
+    if (seenUtteranceIds.has(lowerId)) {
+      dirty = true;
+      continue;
+    }
+    seenUtteranceIds.add(lowerId);
+    const subset = VALID_UTTERANCE_SUBSETS.has(raw.subset) ? raw.subset : 'custom';
     const status = VALID_UTTERANCE_STATUSES.has(raw.status) ? raw.status : 'pending';
+    const attempts =
+      typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) && raw.attempts >= 0
+        ? Math.floor(raw.attempts)
+        : 0;
     const rawFlags = Array.isArray(raw.flags) ? raw.flags : [];
     const flags = rawFlags.filter((f): f is DatasetUtterance['flags'][number] =>
       VALID_QUALITY_FLAGS.has(f)
     );
-    if (status !== raw.status || !Array.isArray(raw.flags) || flags.length !== rawFlags.length) {
+    const rawDuration = raw.durationSec;
+    const durationSec =
+      rawDuration === undefined
+        ? undefined
+        : typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration >= 0
+          ? rawDuration
+          : undefined;
+    const rawLatency = raw.latencyMs;
+    const latencyMs =
+      rawLatency === undefined
+        ? undefined
+        : typeof rawLatency === 'number' && Number.isFinite(rawLatency) && rawLatency >= 0
+          ? rawLatency
+          : undefined;
+    const rawRmsDb = raw.rmsDb;
+    const rmsDb =
+      rawRmsDb === undefined
+        ? undefined
+        : typeof rawRmsDb === 'number' && Number.isFinite(rawRmsDb)
+          ? rawRmsDb
+          : undefined;
+    const rawPeakDb = raw.peakDb;
+    const peakDb =
+      rawPeakDb === undefined
+        ? undefined
+        : typeof rawPeakDb === 'number' && Number.isFinite(rawPeakDb)
+          ? rawPeakDb
+          : undefined;
+    const rawClipping = raw.clippingRatio;
+    const clippingRatio =
+      rawClipping === undefined
+        ? undefined
+        : typeof rawClipping === 'number' && Number.isFinite(rawClipping) && rawClipping >= 0
+          ? rawClipping
+          : undefined;
+    const rawDrift = raw.driftDistance;
+    const driftDistance =
+      rawDrift === undefined
+        ? undefined
+        : typeof rawDrift === 'number' && Number.isFinite(rawDrift) && rawDrift >= 0
+          ? rawDrift
+          : undefined;
+    if (
+      subset !== raw.subset ||
+      status !== raw.status ||
+      attempts !== raw.attempts ||
+      durationSec !== rawDuration ||
+      latencyMs !== rawLatency ||
+      rmsDb !== rawRmsDb ||
+      peakDb !== rawPeakDb ||
+      clippingRatio !== rawClipping ||
+      driftDistance !== rawDrift ||
+      !Array.isArray(raw.flags) ||
+      flags.length !== rawFlags.length
+    ) {
       dirty = true;
     }
     normalizedUtterances.push({
       ...raw,
+      subset,
       status,
-      attempts: typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) ? raw.attempts : 0,
+      attempts,
+      durationSec,
+      latencyMs,
+      rmsDb,
+      peakDb,
+      clippingRatio,
+      driftDistance,
       flags,
     });
   }
@@ -403,6 +591,7 @@ export class DatasetJobManager {
   private readonly persistQueues = new Map<string, Promise<void>>();
   private readonly jobLocks = new Map<string, Promise<void>>();
   private readonly activeDownloads = new Map<string, number>();
+  private readonly activePrepared = new WeakSet<PreparedDatasetZip>();
   private initPromise: Promise<void> | null = null;
   private initialized = false;
 
@@ -515,7 +704,7 @@ export class DatasetJobManager {
       try {
         const raw = await fs.readFile(file, 'utf8');
         const parsed: unknown = JSON.parse(raw);
-        if (!isDatasetJobDetail(parsed)) continue;
+        if (!isDatasetJobDetail(parsed) || parsed.id !== entry) continue;
         const job = parsed;
 
         let dirty = normalizeLoadedJob(job);
@@ -1173,7 +1362,9 @@ export class DatasetJobManager {
     utterance.driftWarning = bestCandidate.driftWarning;
     utterance.error = undefined;
     utterance.updatedAt = this.now().toISOString();
-    job.lastError = undefined;
+    if (!controller.signal.aborted && job.status === 'running') {
+      job.lastError = undefined;
+    }
     await this.persistJob(job);
   }
 
@@ -1448,8 +1639,21 @@ export class DatasetJobManager {
       // chain on this same lock and check activeDownloads, so they observe the
       // reservation and return 409 instead of racing ZIP preparation/streaming.
       this.activeDownloads.set(job.id, (this.activeDownloads.get(job.id) ?? 0) + 1);
+      this.activePrepared.add(prepared);
       return prepared;
     });
+  }
+
+  releaseDatasetZip(prepared: PreparedDatasetZip): void {
+    if (!this.activePrepared.delete(prepared)) {
+      return;
+    }
+    const remaining = (this.activeDownloads.get(prepared.job.id) ?? 1) - 1;
+    if (remaining <= 0) {
+      this.activeDownloads.delete(prepared.job.id);
+    } else {
+      this.activeDownloads.set(prepared.job.id, remaining);
+    }
   }
 
   async streamDatasetZip(
@@ -1623,12 +1827,7 @@ export class DatasetJobManager {
 
       await writeZipToStream(generateEntries(), output);
     } finally {
-      const remaining = (this.activeDownloads.get(job.id) ?? 1) - 1;
-      if (remaining <= 0) {
-        this.activeDownloads.delete(job.id);
-      } else {
-        this.activeDownloads.set(job.id, remaining);
-      }
+      this.releaseDatasetZip(prepared);
     }
   }
 }
