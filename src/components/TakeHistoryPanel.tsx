@@ -196,6 +196,7 @@ export function TakeHistoryPanel({
                     type="button"
                     className={`ab-btn ${isA ? 'active-a' : ''}`}
                     title={isA ? '比較Aを解除' : '比較Aにセット (Alt+Aで再生)'}
+                    aria-label={isA ? '比較Aを解除' : '比較Aにセット'}
                     aria-pressed={isA}
                     onClick={() => onToggleCompare('a', take.id)}
                   >
@@ -205,6 +206,7 @@ export function TakeHistoryPanel({
                     type="button"
                     className={`ab-btn ${isB ? 'active-b' : ''}`}
                     title={isB ? '比較Bを解除' : '比較Bにセット (Alt+Bで再生)'}
+                    aria-label={isB ? '比較Bを解除' : '比較Bにセット'}
                     aria-pressed={isB}
                     onClick={() => onToggleCompare('b', take.id)}
                   >

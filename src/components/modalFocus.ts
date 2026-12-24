@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
-let lastFocusedOutsideModal: HTMLElement | null = null;
+let lastFocusedOutsideModal: WeakRef<HTMLElement> | null = null;
 
 if (typeof document !== 'undefined') {
   document.addEventListener(
@@ -15,7 +15,7 @@ if (typeof document !== 'undefined') {
         target !== document.body &&
         !target.closest('.modal-backdrop')
       ) {
-        lastFocusedOutsideModal = target;
+        lastFocusedOutsideModal = new WeakRef(target);
       }
     },
     true
@@ -26,7 +26,11 @@ function isVisible(element: HTMLElement): boolean {
   // getClientRects is empty for display:none elements (e.g. hidden file inputs),
   // yet works for position:fixed containers unlike offsetParent checks.
   // :disabled also covers controls disabled by an ancestor <fieldset disabled>.
-  return !element.matches(':disabled') && element.getClientRects().length > 0;
+  if (element.matches(':disabled') || element.getClientRects().length === 0) {
+    return false;
+  }
+  const style = window.getComputedStyle(element);
+  return style.visibility !== 'hidden' && style.visibility !== 'collapse';
 }
 
 /**
@@ -34,20 +38,27 @@ function isVisible(element: HTMLElement): boolean {
  * it, and restores focus to the previously focused control on unmount.
  * Escape/backdrop close behaviour is left to the caller.
  */
-export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
+export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>(
+  returnFocusTo?: RefObject<HTMLElement | null>
+) {
   const containerRef = useRef<T | null>(null);
+  const returnFocusRef = useRef(returnFocusTo);
+  returnFocusRef.current = returnFocusTo;
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     const activeOnMount = document.activeElement;
+    const lastOutside = lastFocusedOutsideModal?.deref() ?? null;
     const previouslyFocused =
       activeOnMount instanceof HTMLElement &&
       activeOnMount !== document.body &&
       activeOnMount !== document.documentElement
         ? activeOnMount
-        : lastFocusedOutsideModal;
+        : lastOutside && document.contains(lastOutside)
+          ? lastOutside
+          : null;
 
     const focusables = (): HTMLElement[] =>
       Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isVisible);
@@ -96,10 +107,13 @@ export function useModalFocusTrap<T extends HTMLElement = HTMLDivElement>() {
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
+      const explicitRestore = returnFocusRef.current?.current ?? null;
       const restore =
-        previouslyFocused && document.contains(previouslyFocused) && isVisible(previouslyFocused)
-          ? previouslyFocused
-          : document.querySelector<HTMLElement>('button:not(:disabled)');
+        explicitRestore && document.contains(explicitRestore) && isVisible(explicitRestore)
+          ? explicitRestore
+          : previouslyFocused && document.contains(previouslyFocused) && isVisible(previouslyFocused)
+            ? previouslyFocused
+            : document.querySelector<HTMLElement>('button:not(:disabled)');
       if (restore && typeof restore.focus === 'function') {
         restore.focus();
       }

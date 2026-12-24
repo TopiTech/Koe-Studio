@@ -161,17 +161,23 @@ export const api = {
     return assertArrayField<CustomVoiceInfo>(res, 'voices');
   },
 
-  designVoice(
-    req: DesignVoiceRequest
+  async designVoice(
+    req: DesignVoiceRequest,
+    signal?: AbortSignal
   ): Promise<{ voice: CustomVoiceInfo; sampleAudioUrl?: string }> {
-    return requestJson(
+    const res = await requestJson<unknown>(
       '/api/voices/design',
       {
         method: 'POST',
         body: JSON.stringify(req),
+        signal,
       },
       LONG_TIMEOUT_MS
     );
+    const voice = assertObjectField<CustomVoiceInfo>(res, 'voice');
+    const sampleAudioUrl =
+      isObject(res) && typeof res.sampleAudioUrl === 'string' ? res.sampleAudioUrl : undefined;
+    return { voice, sampleAudioUrl };
   },
 
   async deleteCustomVoice(id: string): Promise<void> {
@@ -244,7 +250,7 @@ export const api = {
       stability?: TakeStabilitySummary | null;
     };
   }> {
-    return requestJson(
+    const res = await requestJson<unknown>(
       '/api/tts/generate',
       {
         method: 'POST',
@@ -253,6 +259,25 @@ export const api = {
       },
       LONG_TIMEOUT_MS
     );
+    if (!isObject(res)) {
+      throw new Error('サーバーから不正なTTSレスポンス形式を受信しました。');
+    }
+    const take = isObject(res.take) ? (res.take as unknown as TakeRecord) : undefined;
+    const preview = isObject(res.preview)
+      ? (res.preview as unknown as {
+          audioUrl: string;
+          durationSec: number;
+          latencyMs: number;
+          byteLength: number;
+          compiledStyle: string;
+          fingerprint?: VoiceFingerprint | null;
+          stability?: TakeStabilitySummary | null;
+        })
+      : undefined;
+    if (!take && !preview) {
+      throw new Error('サーバーから音声生成結果が返却されませんでした。');
+    }
+    return { take, preview };
   },
 
   async listDatasetJobs(signal?: AbortSignal): Promise<DatasetJobSummary[]> {

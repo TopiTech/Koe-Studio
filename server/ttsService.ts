@@ -19,7 +19,7 @@ import type {
 import { masterVoiceConsistency, type VoiceConsistencyResult } from './audio';
 import { composeSignals } from './fsUtil';
 import { GeminiApiError, generateGeminiTts, type TtsGenerationResult } from './gemini';
-import { computeVoiceFingerprint, emptyFingerprint } from './voiceFingerprint';
+import { computeVoiceFingerprint } from './voiceFingerprint';
 
 export interface StabilizedGenerateOptions {
   signal?: AbortSignal;
@@ -283,7 +283,7 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       seed: number;
       result: TtsGenerationResult;
       mastered: VoiceConsistencyResult | null;
-      fingerprint: VoiceFingerprint;
+      fingerprint: VoiceFingerprint | null;
     }> = [];
     const errors: unknown[] = [];
 
@@ -306,15 +306,12 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
           wavBuffer = result.wav.buffer;
         }
       }
-      let fingerprint: VoiceFingerprint;
+      let fingerprint: VoiceFingerprint | null = null;
       try {
         fingerprint = computeVoiceFingerprint(wavBuffer);
       } catch (err) {
-        console.warn('Voice fingerprint computation failed; falling back to empty fingerprint:', err);
-        fingerprint = {
-          ...emptyFingerprint(),
-          durationSec: result.wav.durationSec,
-        };
+        console.warn('Voice fingerprint computation failed; omitting fingerprint for candidate:', err);
+        fingerprint = null;
       }
       succeeded.push({
         seed: seeds[i],
@@ -489,7 +486,9 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
       const result = callerAbort
         ? await Promise.race([entry.promise, callerAbort])
         : await entry.promise;
-      if (isInitiator) return result;
+      if (isInitiator) {
+        return entry.waiters.size > 1 ? cloneStabilizedResult(result) : result;
+      }
       const shared = cloneStabilizedResult(result);
       shared.latencyMs = Math.max(0, now() - startedAt);
       shared.stability = { ...shared.stability, cacheHit: true };
@@ -504,7 +503,9 @@ export function createVoiceStabilizer(options: VoiceStabilizerOptions = {}) {
     clearCache(): void {
       cache.clear();
       cacheBytes = 0;
-      for (const entry of inFlight.values()) entry.controller.abort();
+      const active = [...inFlight.values()];
+      inFlight.clear();
+      for (const entry of active) entry.controller.abort();
     },
     cacheSize(): number {
       return cache.size;

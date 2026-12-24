@@ -12,28 +12,67 @@ export const MAX_STABILITY_SEED = 0x7fffffff;
 export const FINGERPRINT_BAND_COUNT = 12;
 export const MAX_SPEAKER_LABEL_LENGTH = 32;
 
-/** Labels must fit the dialogue parser's prefix grammar (no colon, <=32 chars). */
+const SPEAKER_LABEL_DISALLOWED_RE = /[:：\r\n\u0085\u2028\u2029\x00-\x1f\x7f]/;
+
+/** Labels must fit the dialogue parser's prefix grammar (no colon/newline/control chars, <=32 chars). */
 export function isSpeakerLabelValid(label: unknown): boolean {
   if (typeof label !== 'string') return false;
   const trimmed = label.trim();
-  return trimmed.length > 0 && trimmed.length <= MAX_SPEAKER_LABEL_LENGTH && !/[:：]/.test(trimmed);
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= MAX_SPEAKER_LABEL_LENGTH &&
+    !SPEAKER_LABEL_DISALLOWED_RE.test(trimmed)
+  );
 }
 
 export function sanitizeSpeakerLabel(label: unknown): string {
   if (typeof label !== 'string') return '';
   return label
-    .trim()
+    .replace(/[\r\n\u0085\u2028\u2029]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
     .replace(/[:：]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
     .slice(0, MAX_SPEAKER_LABEL_LENGTH)
     .trim();
 }
 
-export function resolveSpeakerName(slot: SpeakerSlot, fallbackIndex: number): string {
-  const label = typeof slot.label === 'string' ? slot.label.trim() : '';
+export function resolveSpeakerName(
+  slot: SpeakerSlot | null | undefined,
+  fallbackIndex: number
+): string {
+  const label = typeof slot?.label === 'string' ? slot.label.trim() : '';
   if (isSpeakerLabelValid(label)) return label;
-  const id = typeof slot.id === 'string' ? slot.id.trim() : '';
+  const id = typeof slot?.id === 'string' ? slot.id.trim() : '';
   if (isSpeakerLabelValid(id)) return id;
   return `Speaker${fallbackIndex + 1}`;
+}
+
+/**
+ * Resolves speaker names across all active slots and guarantees case-insensitive
+ * uniqueness so multi-speaker payloads never emit duplicate speakerVoiceConfigs.
+ */
+export function resolveSpeakerNames(
+  slots: Array<SpeakerSlot | null | undefined>
+): string[] {
+  const used = new Set<string>();
+  return slots.map((slot, index) => {
+    const base = resolveSpeakerName(slot, index);
+    if (!used.has(base.toLowerCase())) {
+      used.add(base.toLowerCase());
+      return base;
+    }
+    let suffix = 2;
+    while (true) {
+      const tag = `_${suffix}`;
+      const candidate = `${base.slice(0, MAX_SPEAKER_LABEL_LENGTH - tag.length).trim()}${tag}`;
+      if (!used.has(candidate.toLowerCase())) {
+        used.add(candidate.toLowerCase());
+        return candidate;
+      }
+      suffix += 1;
+    }
+  });
 }
 
 /**
@@ -185,34 +224,37 @@ export function stabilityIdentitySource(source: StabilitySeedSource): string {
   const controls = source.controls ?? ({} as VoiceControls);
   const isMulti =
     source.mode === 'multi' && Array.isArray(source.speakers) && source.speakers.length >= 2;
-  const speakers = isMulti
-    ? source.speakers.slice(0, 2).map((s, i) => ({
-        label: resolveSpeakerName(s, i),
-        voiceName: canonicalizeText(s?.voiceName),
-        styleNote: canonicalizeText(s?.styleNote),
-      }))
-    : [];
+  const activeSpeakers = isMulti ? source.speakers.slice(0, 2) : [];
+  const speakerNames = isMulti ? resolveSpeakerNames(activeSpeakers) : [];
+  const speakers = activeSpeakers.map((s, i) => ({
+    label: speakerNames[i],
+    voiceName: canonicalizeText(s?.voiceName),
+    styleNote: canonicalizeText(s?.styleNote),
+  }));
+  const manualStyle = source.useManualStyleOverride
+    ? canonicalizeText(source.manualStyleOverride)
+    : '';
   return JSON.stringify({
     model: canonicalizeText(source.model),
-    mode: source.mode,
+    mode: isMulti ? 'multi' : 'single',
     voiceName: isMulti ? '' : canonicalizeText(source.voiceName),
     speakers,
-    controls: {
-      pace: clampSliderValue(controls.pace, -2, 2),
-      pitchTone: clampSliderValue(controls.pitchTone, -2, 2),
-      energy: clampSliderValue(controls.energy, -2, 2),
-      expressiveness: clampSliderValue(controls.expressiveness, -2, 2),
-      intimacy: clampSliderValue(controls.intimacy, -1, 1),
-      emotions: canonicalEmotionIds(controls.emotions).filter((id) =>
-        EMOTION_OPTIONS.some((opt) => opt.id === id)
-      ),
-      role: ROLE_OPTIONS.some((opt) => opt.id === controls.role) ? controls.role : '',
-      accent: canonicalizeText(controls.accent),
-      customStyle: canonicalizeText(controls.customStyle),
-    },
-    manualStyle: source.useManualStyleOverride
-      ? canonicalizeText(source.manualStyleOverride)
-      : '',
+    controls: manualStyle
+      ? null
+      : {
+          pace: clampSliderValue(controls.pace, -2, 2),
+          pitchTone: clampSliderValue(controls.pitchTone, -2, 2),
+          energy: clampSliderValue(controls.energy, -2, 2),
+          expressiveness: clampSliderValue(controls.expressiveness, -2, 2),
+          intimacy: clampSliderValue(controls.intimacy, -1, 1),
+          emotions: canonicalEmotionIds(controls.emotions).filter((id) =>
+            EMOTION_OPTIONS.some((opt) => opt.id === id)
+          ),
+          role: ROLE_OPTIONS.some((opt) => opt.id === controls.role) ? controls.role : '',
+          accent: canonicalizeText(controls.accent),
+          customStyle: canonicalizeText(controls.customStyle),
+        },
+    manualStyle,
   });
 }
 
@@ -262,11 +304,13 @@ export function resolveStabilityRuntime(params: StabilityRuntimeParams): Stabili
   const raw = params.stability;
   const cfg = sanitizeStability(raw ?? null);
 
+  const hasValidTemp =
+    typeof params.temperature === 'number' && Number.isFinite(params.temperature);
+
   if (!raw || !cfg.enabled) {
-    const requested = Number(params.temperature);
     const temperature =
-      params.useTemperature && Number.isFinite(requested)
-        ? Math.max(0, Math.min(2, Number(requested.toFixed(2))))
+      params.useTemperature && hasValidTemp
+        ? Math.max(0, Math.min(2, Number(params.temperature.toFixed(2))))
         : null;
     return {
       applied: false,
@@ -280,8 +324,7 @@ export function resolveStabilityRuntime(params: StabilityRuntimeParams): Stabili
     };
   }
 
-  const requested = Number(params.temperature);
-  const baseTemp = params.useTemperature && Number.isFinite(requested) ? requested : 0;
+  const baseTemp = params.useTemperature && hasValidTemp ? params.temperature : 0;
   const temperature = Math.max(0, Math.min(cfg.temperatureCap, 2, Number(baseTemp.toFixed(2))));
   const temperatureRounded = Number(temperature.toFixed(2));
   const seed = cfg.seed !== null ? cfg.seed : derivePresetSeed(params);
@@ -335,6 +378,17 @@ export function isValidFingerprint(value: unknown): value is VoiceFingerprint {
   }
   const bandSum = value.bandEnergies.reduce((acc, n) => acc + n, 0);
   return bandSum <= 1e-6 || Math.abs(bandSum - 1) <= 0.01;
+}
+
+/**
+ * Returns true if the fingerprint is valid AND contains actual vocal spectral
+ * energy (i.e. not an all-zero silent/fallback fingerprint).
+ */
+export function hasVoiceSpectrum(value: unknown): value is VoiceFingerprint {
+  if (!isValidFingerprint(value)) return false;
+  if (value.spectralCentroidHz <= 0) return false;
+  const bandSum = value.bandEnergies.reduce((acc, n) => acc + n, 0);
+  return bandSum > 1e-6;
 }
 
 /**
@@ -457,25 +511,35 @@ export function selectStableCandidate(
     };
   }
 
-  // Medoid: minimal total distance to every other candidate
-  const validCount = valid.filter((v) => v !== null).length;
-  if (validCount === 0) {
+  // Medoid: minimal total distance to every other candidate.
+  // If any candidate has real vocal spectrum, exclude silent/empty-spectrum
+  // candidates so two silent takes can never outvote a valid speech take.
+  const speechIndices: number[] = [];
+  const validIndices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (valid[i] !== null) {
+      validIndices.push(i);
+      if (hasVoiceSpectrum(valid[i])) {
+        speechIndices.push(i);
+      }
+    }
+  }
+  const pool = speechIndices.length > 0 ? speechIndices : validIndices;
+  if (pool.length === 0) {
     return { index: 0, reference: 'single', driftDistance: null, driftWarning: false };
   }
-  if (validCount === 1) {
-    const onlyIndex = valid.findIndex((v) => v !== null);
-    return { index: onlyIndex, reference: 'single', driftDistance: null, driftWarning: false };
+  if (pool.length === 1) {
+    return { index: pool[0], reference: 'single', driftDistance: null, driftWarning: false };
   }
 
-  let bestIndex = 0;
+  let bestIndex = pool[0];
   let bestScore = Number.POSITIVE_INFINITY;
   let bestMean = 0;
-  for (let i = 0; i < n; i++) {
-    if (!valid[i]) continue;
+  for (const i of pool) {
     let sum = 0;
     let counted = 0;
-    for (let j = 0; j < n; j++) {
-      if (i === j || !valid[j]) continue;
+    for (const j of pool) {
+      if (i === j) continue;
       sum += fingerprintDistance(valid[i], valid[j]);
       counted += 1;
     }

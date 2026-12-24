@@ -2,19 +2,29 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import { parseCustomCorpusLines, resolveCorpusEntries } from '../shared/corpus/ita';
 import {
+  buildDatasetManifest,
   buildDatasetReadme,
+  buildGptSovitsRewriteScript,
+  buildGptSovitsTrainList,
+  buildPiperMetadataCsv,
+  buildSbv2EsdList,
   buildTranscriptsJsonl,
+  sanitizeUtteranceId,
 } from '../shared/datasetFormats';
 import {
+  buildGeminiTtsPayload,
   isSpeakerLabelValid,
   parseDialogueScript,
+  resolveSpeakerNames,
   sanitizeSpeakerLabel,
 } from '../shared/promptCompiler';
 import {
   derivePresetSeed,
   fingerprintDistance,
+  hasVoiceSpectrum,
   isValidFingerprint,
   MAX_SPEAKER_LABEL_LENGTH,
+  resolveStabilityRuntime,
   sanitizeStability,
   selectStableCandidate,
   stabilityIdentitySource,
@@ -184,5 +194,177 @@ describe('dataset export formatting', () => {
     };
     expect(sanitizeStability(job.preset.stability).temperatureCap).toBe(0.3);
     expect(buildDatasetReadme(job, ['sbv2'], 'preset')).toContain('Temperature:   0.30');
+  });
+
+  it('rejects newlines/control chars in speaker labels and deduplicates colliding speaker names', () => {
+    expect(isSpeakerLabelValid('Alice\nBob')).toBe(false);
+    expect(isSpeakerLabelValid('Alice\rBob')).toBe(false);
+    expect(isSpeakerLabelValid('Alice\x00Bob')).toBe(false);
+    expect(sanitizeSpeakerLabel('Alice\nBob:1')).toBe('Alice Bob1');
+
+    const deduped = resolveSpeakerNames([
+      { id: 's1', label: 'Alice', voiceName: 'Kore', styleNote: '' },
+      { id: 's2', label: 'alice', voiceName: 'Puck', styleNote: '' },
+    ]);
+    expect(deduped).toEqual(['Alice', 'alice_2']);
+
+    const payload = buildGeminiTtsPayload({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'multi',
+      voiceName: 'Kore',
+      speakers: [
+        { id: 's1', label: 'Alice', voiceName: 'Kore', styleNote: 'calm' },
+        { id: 's2', label: 'alice', voiceName: 'Puck', styleNote: 'bright' },
+      ],
+      temperature: 0.3,
+      useTemperature: true,
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      script: 'Alice: こんにちは\nalice_2: やあ',
+    });
+    const multiCfg = payload.generationConfig.speechConfig.multiSpeakerVoiceConfig as {
+      speakerVoiceConfigs: Array<{ speaker: string }>;
+    };
+    expect(multiCfg.speakerVoiceConfigs.map((c) => c.speaker)).toEqual(['Alice', 'alice_2']);
+
+    // 32-char label followed by space before colon still parses as speaker prefix
+    const maxLabel = 'A'.repeat(MAX_SPEAKER_LABEL_LENGTH);
+    const parsed = parseDialogueScript(`${maxLabel} : テスト`, [
+      { id: 's1', label: maxLabel, voiceName: 'Kore', styleNote: '' },
+    ]);
+    expect(parsed).toEqual([{ speaker: maxLabel, text: 'テスト' }]);
+  });
+
+  it('short-circuits unused controls in stabilityIdentitySource during manual override and prefers speech over silence in medoid', () => {
+    const manualA = stabilityIdentitySource({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'single',
+      voiceName: 'Kore',
+      speakers: [],
+      controls: { ...DEFAULT_CONTROLS, pace: -2 },
+      useManualStyleOverride: true,
+      manualStyleOverride: 'calm narration',
+    });
+    const manualB = stabilityIdentitySource({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'single',
+      voiceName: 'Kore',
+      speakers: [],
+      controls: { ...DEFAULT_CONTROLS, pace: 2 },
+      useManualStyleOverride: true,
+      manualStyleOverride: 'calm narration',
+    });
+    expect(manualA).toBe(manualB);
+
+    // Non-number temperature must not coerce null to 0 when stability is disabled
+    const rt = resolveStabilityRuntime({
+      model: 'gemini-3.8-flash-tts',
+      mode: 'single',
+      voiceName: 'Kore',
+      speakers: [],
+      controls: DEFAULT_CONTROLS,
+      useManualStyleOverride: false,
+      manualStyleOverride: '',
+      temperature: null as unknown as number,
+      useTemperature: true,
+      stability: null,
+    });
+    expect(rt.temperature).toBeNull();
+
+    // Two silent/empty fingerprints must not outvote one real speech candidate in medoid selection
+    const silent = makeFingerprint({
+      spectralCentroidHz: 0,
+      pitchMedianHz: 0,
+      bandEnergies: new Array<number>(12).fill(0),
+    });
+    const speech = makeFingerprint();
+    expect(hasVoiceSpectrum(silent)).toBe(false);
+    expect(hasVoiceSpectrum(speech)).toBe(true);
+    const selected = selectStableCandidate([silent, speech, silent], null, 0.35);
+    expect(selected.index).toBe(1);
+  });
+
+  it('parses custom corpus without mangling timestamps/URLs/leading-hyphens and sanitizes formatter IDs', () => {
+    const entries = parseCustomCorpusLines(
+      [
+        '12:30に出発します。',
+        'https://example.com を開く',
+        '-f: ハイフン先頭テスト',
+        'UTT_001:',
+        'UTT_002:   ',
+        'VALID_01:こんにちは',
+      ].join('\n')
+    );
+    expect(entries.map((e) => [e.id, e.text])).toEqual([
+      ['CUSTOM_001', '12:30に出発します。'],
+      ['CUSTOM_002', 'https://example.com を開く'],
+      ['CUSTOM_003', '-f: ハイフン先頭テスト'],
+      ['VALID_01', 'こんにちは'],
+    ]);
+
+    expect(sanitizeUtteranceId('../../evil|a\nb')).toBe('_evil_a_b');
+    const crafted = [
+      {
+        id: '../bad|id\n2',
+        subset: 'custom' as const,
+        text: '本文',
+        status: 'done' as const,
+        attempts: 1,
+        flags: [],
+      },
+    ];
+    expect(buildSbv2EsdList(crafted, 'spk')).toBe('raw/_bad_id_2.wav|spk|JP|本文\n');
+    expect(buildGptSovitsTrainList(crafted, 'spk')).toBe('wavs/_bad_id_2.wav|spk|ja|本文\n');
+    expect(buildPiperMetadataCsv(crafted)).toBe('_bad_id_2|本文\n');
+    expect(buildGptSovitsRewriteScript('spk')).toContain('abs_wav.relative_to(base_dir)');
+
+    const customJob: DatasetJobDetail = {
+      id: 'ds-custom',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      status: 'completed',
+      preset: {
+        id: 'p1',
+        name: 'preset',
+        model: 'gemini-3.8-flash-tts',
+        mode: 'single',
+        voiceName: 'Kore',
+        temperature: 0.3,
+        useTemperature: true,
+        controls: DEFAULT_CONTROLS,
+        useManualStyleOverride: false,
+        manualStyleOverride: '',
+        compiledStyle: '',
+      },
+      options: {
+        speakerSlug: 'preset',
+        formats: ['sbv2'],
+        corpusPreset: 'custom',
+        appendCustomToCorpus: false,
+        temperatureOverride: null,
+        concurrency: 1,
+        minIntervalMs: 1500,
+        sbv2SampleRate: 24000,
+        rvcSampleRate: 24000,
+        maxQualityRetries: 3,
+        stabilityCandidates: null,
+      },
+      stats: {
+        total: 1,
+        done: 1,
+        failed: 0,
+        pending: 0,
+        running: 0,
+        flagged: 0,
+        totalDurationSec: 1,
+        avgLatencyMs: 100,
+        etaSec: null,
+      },
+      utterances: crafted,
+    };
+    const manifest = JSON.parse(buildDatasetManifest(customJob, ['sbv2'], crafted));
+    expect(manifest.corpusAttribution.name).toBe('Custom User Corpus');
+    expect(buildDatasetReadme(customJob, ['sbv2'], 'preset')).not.toContain('mmorise/ita-corpus');
   });
 });

@@ -15,6 +15,16 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CUSTOM_VOICE_ID_RE = /^voice_[a-zA-Z0-9_-]+$/;
 const MAX_SEED_UNSUPPORTED_CACHE = 128;
+const SUPPORTED_AUDIO_MIME_RE = /^audio\/(wav|x-wav|wave|l16|pcm)(\s*;.*)?$/i;
+
+function isSupportedAudioMimeType(mimeType: unknown): boolean {
+  if (typeof mimeType !== 'string' || !mimeType.trim()) return true;
+  return SUPPORTED_AUDIO_MIME_RE.test(mimeType.trim());
+}
+
+function isValidBase64Audio(data: string): boolean {
+  return data.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 !== 1;
+}
 
 function isValidModelId(model: unknown): model is string {
   return (
@@ -386,7 +396,7 @@ export async function generateGeminiTts(
           abortErr.name = 'AbortError';
           throw abortErr;
         }
-        if (isAbortError(err)) {
+        if (timeoutController.signal.aborted || isAbortError(err)) {
           throw new GeminiApiError(
             'Gemini TTS API の応答がタイムアウトしました（90秒）。テキストを短くして再試行してください。',
             { status: 408, retryable: true }
@@ -443,8 +453,7 @@ export async function generateGeminiTts(
   });
   const audioPart = audioCandidates.find((p) => {
     const inlineData = isPlainObject(p.inlineData) ? p.inlineData : undefined;
-    const mt = inlineData?.mimeType;
-    return typeof mt !== 'string' || !mt.trim() || /^audio\//i.test(mt.trim());
+    return isSupportedAudioMimeType(inlineData?.mimeType);
   });
   const fallbackNonAudioPart = audioPart ? undefined : audioCandidates[0];
   const chosenInlineData = isPlainObject(audioPart?.inlineData) ? audioPart.inlineData : undefined;
@@ -484,7 +493,7 @@ export async function generateGeminiTts(
 
   const mimeType = typeof chosenInlineData.mimeType === 'string' ? chosenInlineData.mimeType : undefined;
   const base64 = chosenInlineData.data;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+  if (!isValidBase64Audio(base64)) {
     throw new GeminiApiError('音声データのエンコード形式が不正です。', {
       status: 502,
       retryable: true,
@@ -584,7 +593,7 @@ export async function listCustomVoices(): Promise<CustomVoiceInfo[]> {
       if (!pageToken) break;
     }
   } catch (err) {
-    if (isAbortError(err)) {
+    if (controller.signal.aborted || isAbortError(err)) {
       throw new GeminiApiError('カスタムボイス一覧の取得がタイムアウトしました。', {
         status: 408,
         retryable: true,
@@ -684,7 +693,7 @@ export async function createDesignedVoice(
     });
     data = isPlainObject(parsedDesign) ? parsedDesign : {};
   } catch (err) {
-    if (isAbortError(err)) {
+    if (controller.signal.aborted || isAbortError(err)) {
       throw new GeminiApiError('Voice Design API の応答がタイムアウトしました（90秒）。', {
         status: 408,
         retryable: true,
@@ -712,8 +721,12 @@ export async function createDesignedVoice(
   let sampleAudioUrl: string | undefined;
   const sampleAudio = isPlainObject(data.sample_audio) ? data.sample_audio : undefined;
   const sampleMime = typeof sampleAudio?.mime_type === 'string' ? sampleAudio.mime_type : undefined;
-  const sampleMimeValid = !sampleMime || !sampleMime.trim() || /^audio\//i.test(sampleMime.trim());
-  if (sampleMimeValid && typeof sampleAudio?.data === 'string' && sampleAudio.data.length > 0) {
+  const sampleMimeValid = isSupportedAudioMimeType(sampleMime);
+  if (
+    sampleMimeValid &&
+    typeof sampleAudio?.data === 'string' &&
+    isValidBase64Audio(sampleAudio.data)
+  ) {
     const raw = Buffer.from(sampleAudio.data, 'base64');
     if (raw.length > 0) {
       try {
@@ -770,7 +783,7 @@ export async function deleteCustomVoice(voiceId: string): Promise<void> {
         : {};
     }
   } catch (err) {
-    if (isAbortError(err)) {
+    if (controller.signal.aborted || isAbortError(err)) {
       throw new GeminiApiError('カスタムボイス削除APIがタイムアウトしました。', {
         status: 408,
         retryable: true,

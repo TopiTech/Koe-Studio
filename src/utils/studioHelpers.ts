@@ -74,7 +74,9 @@ export function sanitizeDownloadFilename(name: string, fallback = 'audio'): stri
   const cleaned = name
     .replace(/[^\w\u3040-\u30ff\u4e00-\u9faf-]+/g, '_')
     .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64)
+    .replace(/_+$/g, '');
   return cleaned || fallback;
 }
 

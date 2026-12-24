@@ -101,7 +101,12 @@ export function WaveformPlayer({
     setAudioError(null);
 
     if (!audioUrl) {
-      audioRef.current?.pause();
+      const el = audioRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
       setPeaks([]);
       return;
     }
@@ -109,8 +114,8 @@ export function WaveformPlayer({
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 30000);
     let cancelled = false;
+    let activeCtx: AudioContext | null = null;
     (async () => {
-      let ctx: AudioContext | null = null;
       try {
         const res = await fetch(audioUrl, { signal: controller.signal });
         if (!res.ok) {
@@ -123,8 +128,8 @@ export function WaveformPlayer({
           setPeaks([]);
           return;
         }
-        ctx = new AudioCtx();
-        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        activeCtx = new AudioCtx();
+        const decoded = await activeCtx.decodeAudioData(arrayBuf.slice(0));
         if (cancelled) return;
         if (decoded.numberOfChannels === 0) {
           setPeaks([]);
@@ -153,8 +158,10 @@ export function WaveformPlayer({
         }
       } finally {
         window.clearTimeout(timeoutId);
-        if (ctx) {
-          await ctx.close().catch(() => undefined);
+        if (activeCtx) {
+          const ctxToClose = activeCtx;
+          activeCtx = null;
+          await ctxToClose.close().catch(() => undefined);
         }
       }
     })();
@@ -163,6 +170,11 @@ export function WaveformPlayer({
       cancelled = true;
       window.clearTimeout(timeoutId);
       controller.abort();
+      if (activeCtx) {
+        const ctxToClose = activeCtx;
+        activeCtx = null;
+        void ctxToClose.close().catch(() => undefined);
+      }
     };
   }, [audioUrl]);
 
@@ -196,7 +208,8 @@ export function WaveformPlayer({
     if (!el || !audioUrl) return;
     if (el.paused) {
       setAudioError(null);
-      el.play().catch(() => {
+      el.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         if (isMountedRef.current) {
           setAudioError('音声の再生を開始できませんでした。');
         }
@@ -230,7 +243,10 @@ export function WaveformPlayer({
     ctx.fillRect(0, Math.floor(height / 2), width, 1);
 
     const sourceBars = peaks.length > 0 ? peaks : Array.from({ length: 64 }, () => 0.08);
-    const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
+    const progress =
+      duration > 0 && Number.isFinite(currentTime)
+        ? Math.max(0, Math.min(1, currentTime / duration))
+        : 0;
     const availableWidth = Math.max(1, width - 16);
     const gap = sourceBars.length <= Math.floor((availableWidth + 2) / 3) ? 2 : 1;
     const maxBars = Math.max(1, Math.floor((availableWidth + gap) / (1 + gap)));
@@ -270,7 +286,8 @@ export function WaveformPlayer({
     if (!el || !audioUrl) return;
     if (el.paused) {
       setAudioError(null);
-      el.play().catch(() => {
+      el.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         if (isMountedRef.current) {
           setAudioError('音声の再生を開始できませんでした。');
         }
@@ -425,7 +442,11 @@ export function WaveformPlayer({
             setAudioError('音声ファイルの読み込みに失敗しました。');
           }
         }}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onTimeUpdate={(e) => {
+          if (Number.isFinite(e.currentTarget.currentTime)) {
+            setCurrentTime(e.currentTarget.currentTime);
+          }
+        }}
         onLoadedMetadata={(e) => {
           e.currentTarget.playbackRate = speedRef.current;
           setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0);
@@ -447,6 +468,7 @@ export function WaveformPlayer({
           <button
             type="button"
             className={`player-btn-dark ${loop ? 'active' : ''}`}
+            aria-pressed={loop}
             onClick={() => setLoop((v) => !v)}
             disabled={!audioUrl}
             title="ループ再生"
@@ -458,6 +480,7 @@ export function WaveformPlayer({
           <button
             type="button"
             className="player-btn-dark mono"
+            aria-label={`再生速度 ${SPEEDS[speedIdx].toFixed(2).replace(/\.00$/, '.0')}倍`}
             onClick={() => setSpeedIdx((i) => (i + 1) % SPEEDS.length)}
             disabled={!audioUrl}
             title="再生速度を切り替え"

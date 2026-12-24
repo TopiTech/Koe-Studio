@@ -284,4 +284,56 @@ describe('HTTP API error and validation boundaries', () => {
       await close();
     }
   });
+
+  it('rejects unsupported compressed audio MIME types from Gemini instead of wrapping as PCM', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'koe-api-mime-'));
+    tempDirs.push(dir);
+    process.env.GEMINI_API_KEY = 'test-key';
+    globalThis.fetch = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (!url.startsWith('https://generativelanguage.googleapis.com/')) {
+        return originalFetch(input, init);
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/mpeg',
+                      data: Buffer.from('not-pcm-mp3-bytes').toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const { baseUrl, close } = await startApp(dir);
+    try {
+      const res = await fetch(`${baseUrl}/api/tts/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-3.8-flash-tts',
+          mode: 'single',
+          voiceName: 'Kore',
+          speakers: [],
+          controls: DEFAULT_CONTROLS,
+          script: 'テスト',
+          saveToHistory: false,
+          stability: null,
+        }),
+      });
+      expect(res.status).toBe(502);
+    } finally {
+      await close();
+    }
+  });
 });

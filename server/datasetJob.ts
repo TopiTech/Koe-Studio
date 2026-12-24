@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
+import zlib from 'node:zlib';
 import { DEFAULT_CONTROLS } from '../shared/catalog';
 import { isValidCorpusPresetId, resolveCorpusEntries } from '../shared/corpus/ita';
 import {
@@ -22,6 +24,7 @@ import {
   canonicalEmotionIds,
   cloneStability,
   derivePresetSeed,
+  hasVoiceSpectrum,
   isValidFingerprint,
   MAX_STABILITY_CANDIDATES,
   MAX_STABILITY_SEED,
@@ -43,11 +46,11 @@ import type {
   VoiceFingerprint,
 } from '../shared/types';
 import {
-  concatWavsWithSilence,
   detectFfmpeg,
   extractPcmFromWav,
   postProcessDatasetWav,
   resampleWavWithFfmpeg,
+  wrapPcmAsWav,
 } from './audio';
 import {
   cleanupOrphanedTempFiles,
@@ -737,13 +740,15 @@ export class DatasetJobManager {
         cleanupOrphanedTempFiles(this.wavDir(entry)),
       ]);
       const file = this.jobFile(entry);
+      let job: DatasetJobDetail;
+      let dirty = false;
       try {
         const raw = await fs.readFile(file, 'utf8');
         const parsed: unknown = JSON.parse(raw);
         if (!isDatasetJobDetail(parsed) || parsed.id !== entry) continue;
-        const job = parsed;
+        job = parsed;
 
-        let dirty = normalizeLoadedJob(job);
+        dirty = normalizeLoadedJob(job);
         if (job.status === 'running' || job.status === 'queued') {
           job.status = 'paused';
           job.pauseReason =
@@ -757,16 +762,27 @@ export class DatasetJobManager {
           }
         }
         job.stats = computeStats(job);
-        this.jobs.set(job.id, job);
-        if (dirty) {
-          await this.persistJob(job);
-        }
       } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (code === 'ENOENT') continue;
         const backup = await quarantineCorruptFile(file);
         console.warn(
           `Corrupted dataset job at ${entry} (backed up to ${backup ?? '(failed)'}); skipping.`,
           err
         );
+        continue;
+      }
+
+      this.jobs.set(job.id, job);
+      if (dirty) {
+        try {
+          await this.persistJob(job);
+        } catch (persistErr) {
+          console.warn(`Failed to persist recovered dataset job ${job.id}:`, persistErr);
+        }
       }
     }
   }
@@ -791,6 +807,9 @@ export class DatasetJobManager {
   }
 
   async createJob(req: CreateDatasetJobRequest | Record<string, unknown>): Promise<DatasetJobDetail> {
+    if (this.shuttingDown) {
+      throw new DatasetHttpError(503, 'サーバー終了処理中のため新規ジョブを作成できません。');
+    }
     await this.initialize();
     if (!isPlainObject(req)) {
       throw new DatasetHttpError(400, 'リクエストボディはオブジェクトである必要があります。');
@@ -1031,9 +1050,11 @@ export class DatasetJobManager {
         : base.candidates;
     const tempOverride = job.options.temperatureOverride;
     const hasTempOverride = typeof tempOverride === 'number' && Number.isFinite(tempOverride);
-    const anchor = isValidFingerprint(job.anchorFingerprint)
-      ? job.anchorFingerprint
-      : base.anchorFingerprint;
+    const anchor = isValidFingerprint(base.anchorFingerprint)
+      ? base.anchorFingerprint
+      : isValidFingerprint(job.anchorFingerprint)
+        ? job.anchorFingerprint
+        : null;
 
     let seed = base.seed;
     if (base.enabled && retryOffset > 0) {
@@ -1089,6 +1110,9 @@ export class DatasetJobManager {
   }
 
   private async runJob(job: DatasetJobDetail, controller: AbortController): Promise<void> {
+    if (controller.signal.aborted || !this.jobs.has(job.id) || job.status !== 'queued') {
+      return;
+    }
     let workers: Promise<void>[] = [];
     try {
       job.status = 'running';
@@ -1394,10 +1418,12 @@ export class DatasetJobManager {
       return;
     }
 
-    // Lock the voice anchor only after a validated, non-silent take is committed.
+    // Lock the voice anchor only after a validated, non-silent take with vocal
+    // spectrum is committed, and never shadow a user-pinned preset anchor.
     if (
-      bestCandidate.fingerprint &&
+      hasVoiceSpectrum(bestCandidate.fingerprint) &&
       !bestCandidate.flags.includes('near_silent') &&
+      !isValidFingerprint(job.preset.stability?.anchorFingerprint) &&
       !isValidFingerprint(job.anchorFingerprint)
     ) {
       job.anchorFingerprint = bestCandidate.fingerprint;
@@ -1440,6 +1466,9 @@ export class DatasetJobManager {
   }
 
   async resumeJob(jobId: string): Promise<DatasetJobDetail> {
+    if (this.shuttingDown) {
+      throw new DatasetHttpError(503, 'サーバー終了処理中のため再開できません。');
+    }
     this.assertJobId(jobId);
     return this.withJobLock(jobId, async () => {
       const job = this.jobs.get(jobId);
@@ -1513,6 +1542,9 @@ export class DatasetJobManager {
   }
 
   async retryJob(jobId: string, scope: 'failed' | 'flagged'): Promise<DatasetJobDetail> {
+    if (this.shuttingDown) {
+      throw new DatasetHttpError(503, 'サーバー終了処理中のため再生成できません。');
+    }
     this.assertJobId(jobId);
     return this.withJobLock(jobId, async () => {
       const job = this.jobs.get(jobId);
@@ -1686,11 +1718,16 @@ export class DatasetJobManager {
         if (hasPiper) projectedZipBytes += estimateAtRate(22050);
         if (hasCoeiroink) projectedZipBytes += estimateAtRate(44100);
         if (hasRvc) {
-          // Master clips are 24kHz mono 16-bit WAV; RVC export may resample to
-          // 40/48kHz, so scale the on-disk payload to the target rate.
+          // Master clips are 24kHz mono 16-bit WAV; RVC export writes both
+          // individual clips AND the concatenated `_full.wav` with silence gaps.
           const rvcEstimate = estimateAtRate(rvcSampleRate);
-          projectedZipBytes += rvcEstimate;
-          rvcProjectedPcmBytes += Math.max(0, rvcEstimate - 44);
+          const clipPcm = Math.max(0, rvcEstimate - 44);
+          const gapBytes =
+            includedUtterances.length > 1
+              ? Math.round(rvcSampleRate * RVC_SILENCE_SEC) * 2
+              : 0;
+          projectedZipBytes += rvcEstimate + clipPcm + gapBytes + (includedUtterances.length === 1 ? 44 : 0);
+          rvcProjectedPcmBytes += clipPcm;
         }
         if (projectedZipBytes > MAX_PROJECTED_ZIP_BYTES) {
           throw new DatasetHttpError(
@@ -1852,76 +1889,135 @@ export class DatasetJobManager {
           };
         }
 
-        const rvcBuffers: Buffer[] = [];
+        const rvcSpoolPath = hasRvc
+          ? path.join(manager.jobDir(job.id), `rvc-full-${crypto.randomBytes(6).toString('hex')}.tmp`)
+          : null;
+        let rvcSpoolHandle: fs.FileHandle | null = null;
+        let rvcTotalPcmBytes = 0;
+        let rvcClipCount = 0;
+        const rvcSilenceBuf = hasRvc
+          ? Buffer.alloc(Math.max(0, Math.round(rvcSampleRate * RVC_SILENCE_SEC)) * 2, 0)
+          : null;
 
-        for (const u of includedUtterances) {
-          assertNotAborted();
-          const masterWav = await fs.readFile(manager.wavFile(job.id, u.id));
-          const resampledCache = new Map<number, Buffer>();
-          try {
-            const meta = extractPcmFromWav(masterWav);
-            if (meta.audioFormat === 1 && meta.sampleRate === 24000 && meta.channels === 1 && meta.bitDepth === 16) {
-              resampledCache.set(24000, masterWav);
-            }
-          } catch {
-            // Leave cache empty so resample reports format error cleanly
+        try {
+          if (rvcSpoolPath) {
+            rvcSpoolHandle = await fs.open(rvcSpoolPath, 'wx');
           }
 
-          const getWavAtRate = async (rate: number): Promise<Buffer> => {
+          for (const u of includedUtterances) {
             assertNotAborted();
-            const cached = resampledCache.get(rate);
-            if (cached) return cached;
-            const converted = await manager.resample(masterWav, rate, signal);
-            resampledCache.set(rate, converted);
-            return converted;
-          };
+            const masterWav = await fs.readFile(manager.wavFile(job.id, u.id));
+            const resampledCache = new Map<number, Buffer>();
+            try {
+              const meta = extractPcmFromWav(masterWav);
+              if (meta.audioFormat === 1 && meta.sampleRate === 24000 && meta.channels === 1 && meta.bitDepth === 16) {
+                resampledCache.set(24000, masterWav);
+              }
+            } catch {
+              // Leave cache empty so resample reports format error cleanly
+            }
 
-          if (hasSbv2) {
-            yield {
-              name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/raw/${u.id}.wav`,
-              data: await getWavAtRate(sbv2SampleRate),
-              mtime,
+            const getWavAtRate = async (rate: number): Promise<Buffer> => {
+              assertNotAborted();
+              const cached = resampledCache.get(rate);
+              if (cached) return cached;
+              const converted = await manager.resample(masterWav, rate, signal);
+              resampledCache.set(rate, converted);
+              return converted;
             };
-          }
-          if (hasGptSovits) {
-            yield {
-              name: `${rootDir}/gpt-sovits/wavs/${u.id}.wav`,
-              data: await getWavAtRate(24000),
-              mtime,
-            };
-          }
-          if (hasPiper) {
-            yield {
-              name: `${rootDir}/piper/wavs/${u.id}.wav`,
-              data: await getWavAtRate(22050),
-              mtime,
-            };
-          }
-          if (hasCoeiroink) {
-            yield {
-              name: `${rootDir}/coeiroink/wavs/${u.id}.wav`,
-              data: await getWavAtRate(44100),
-              mtime,
-            };
-          }
-          if (hasRvc) {
-            const rvcWav = await getWavAtRate(rvcSampleRate);
-            rvcBuffers.push(rvcWav);
-            yield {
-              name: `${rootDir}/rvc/clips/${u.id}.wav`,
-              data: rvcWav,
-              mtime,
-            };
-          }
-        }
 
-        if (hasRvc && rvcBuffers.length > 0) {
-          const fullWav = concatWavsWithSilence(rvcBuffers, RVC_SILENCE_SEC, rvcSampleRate);
-          yield {
-            name: `${rootDir}/rvc/${speakerSlug}_full.wav`,
-            data: fullWav.buffer,
-            mtime,
-          };
+            if (hasSbv2) {
+              yield {
+                name: `${rootDir}/style-bert-vits2/Data/${speakerSlug}/raw/${u.id}.wav`,
+                data: await getWavAtRate(sbv2SampleRate),
+                mtime,
+              };
+            }
+            if (hasGptSovits) {
+              yield {
+                name: `${rootDir}/gpt-sovits/wavs/${u.id}.wav`,
+                data: await getWavAtRate(24000),
+                mtime,
+              };
+            }
+            if (hasPiper) {
+              yield {
+                name: `${rootDir}/piper/wavs/${u.id}.wav`,
+                data: await getWavAtRate(22050),
+                mtime,
+              };
+            }
+            if (hasCoeiroink) {
+              yield {
+                name: `${rootDir}/coeiroink/wavs/${u.id}.wav`,
+                data: await getWavAtRate(44100),
+                mtime,
+              };
+            }
+            if (hasRvc) {
+              const rvcWav = await getWavAtRate(rvcSampleRate);
+              if (rvcSpoolHandle) {
+                const { pcm } = extractPcmFromWav(rvcWav);
+                const alignedLen = pcm.length - (pcm.length % 2);
+                const alignedPcm = alignedLen === pcm.length ? pcm : pcm.subarray(0, alignedLen);
+                if (rvcClipCount > 0 && rvcSilenceBuf && rvcSilenceBuf.length > 0) {
+                  await rvcSpoolHandle.writeFile(rvcSilenceBuf);
+                  rvcTotalPcmBytes += rvcSilenceBuf.length;
+                }
+                if (alignedPcm.length > 0) {
+                  await rvcSpoolHandle.writeFile(alignedPcm);
+                  rvcTotalPcmBytes += alignedPcm.length;
+                }
+                rvcClipCount += 1;
+              }
+              yield {
+                name: `${rootDir}/rvc/clips/${u.id}.wav`,
+                data: rvcWav,
+                mtime,
+              };
+            }
+          }
+
+          if (rvcSpoolHandle) {
+            await rvcSpoolHandle.close();
+            rvcSpoolHandle = null;
+          }
+
+          if (hasRvc && rvcClipCount > 0 && rvcSpoolPath) {
+            // Build 44-byte WAV header for the total concatenated PCM size
+            const wavHeader = wrapPcmAsWav(Buffer.alloc(0), rvcSampleRate, 1, 16).buffer;
+            wavHeader.writeUInt32LE(36 + rvcTotalPcmBytes, 4);
+            wavHeader.writeUInt32LE(rvcTotalPcmBytes, 40);
+
+            // Compute CRC32 over header + spooled PCM in streaming chunks (O(1) RAM)
+            let crc = zlib.crc32(wavHeader);
+            for await (const chunk of createReadStream(rvcSpoolPath)) {
+              assertNotAborted();
+              crc = zlib.crc32(chunk as Buffer, crc);
+            }
+
+            const spoolFile = rvcSpoolPath;
+            yield {
+              name: `${rootDir}/rvc/${speakerSlug}_full.wav`,
+              size: wavHeader.length + rvcTotalPcmBytes,
+              crc: crc >>> 0,
+              chunks: async function* () {
+                yield wavHeader;
+                for await (const chunk of createReadStream(spoolFile)) {
+                  assertNotAborted();
+                  yield chunk as Buffer;
+                }
+              },
+              mtime,
+            };
+          }
+        } finally {
+          if (rvcSpoolHandle) {
+            await rvcSpoolHandle.close().catch(() => undefined);
+          }
+          if (rvcSpoolPath) {
+            await fs.unlink(rvcSpoolPath).catch(() => undefined);
+          }
         }
       }
 

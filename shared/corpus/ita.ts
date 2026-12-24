@@ -534,7 +534,15 @@ export function parseCustomCorpusLines(
     const trimmed = line.replace(/^\uFEFF/, '').trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    const match = trimmed.match(/^([A-Za-z0-9_-]+)[:\t](.+)$/);
+    // Match either "<id>\t<text>" (any safe id) or "<id>:<text>" (excluding URLs like https://
+    // and pure-digit timestamps like 12:30). IDs must start with [A-Za-z0-9_] (no leading "-").
+    const tabMatch = trimmed.match(/^([A-Za-z0-9_][A-Za-z0-9_-]*)\t(.*)$/);
+    const colonMatch = !tabMatch
+      ? trimmed.match(/^([A-Za-z0-9_][A-Za-z0-9_-]*):(?!\/\/)(.*)$/)
+      : null;
+    const match =
+      tabMatch ??
+      (colonMatch && !/^\d+$/.test(colonMatch[1]) ? colonMatch : null);
     let id: string;
     let text: string;
     if (match) {

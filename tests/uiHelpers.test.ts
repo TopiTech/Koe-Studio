@@ -110,6 +110,8 @@ describe('studio UI catalog and helpers', () => {
   it('sanitizes download filenames safely', () => {
     expect(sanitizeDownloadFilename('朝のニュース / テスト')).toBe('朝のニュース_テスト');
     expect(sanitizeDownloadFilename('///', 'fallback')).toBe('fallback');
+    const longName = sanitizeDownloadFilename('あ'.repeat(120));
+    expect(longName.length).toBe(64);
   });
 
   it('creates, clones, matches, and summarizes per-preset custom tuning profiles', () => {

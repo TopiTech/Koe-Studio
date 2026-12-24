@@ -1,14 +1,24 @@
 import type { Writable } from 'node:stream';
 import zlib from 'node:zlib';
 
-export interface ZipEntryInput {
-  name: string;
-  data: Buffer;
-  mtime?: Date;
-}
+export type ZipEntryInput =
+  | {
+      name: string;
+      data: Buffer;
+      mtime?: Date;
+    }
+  | {
+      name: string;
+      size: number;
+      crc: number;
+      chunks: () => AsyncIterable<Buffer>;
+      mtime?: Date;
+    };
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
-const MAX_ZIP_BYTES = 0xffffffff;
+// 0xFFFFFFFF and 0xFFFF are reserved ZIP64 sentinel values per PKWARE APPNOTE.
+const MAX_ZIP_BYTES = 0xfffffffe;
+const MAX_ZIP_ENTRIES = 0xfffe;
 
 function normalizeEntryName(name: string): string {
   if (CONTROL_CHAR_RE.test(name)) {
@@ -128,8 +138,8 @@ export async function writeZipToStream(
 
   try {
     for await (const entry of entries) {
-      if (records.length >= 0xffff) {
-        throw new Error('ZIP64 is not supported for archives exceeding 65535 entries');
+      if (records.length >= MAX_ZIP_ENTRIES) {
+        throw new Error('ZIP64 is not supported for archives exceeding 65534 entries');
       }
       const safeName = normalizeEntryName(entry.name);
       const lowerName = safeName.toLowerCase();
@@ -138,9 +148,9 @@ export async function writeZipToStream(
       }
       seenNames.add(lowerName);
       const nameBytes = Buffer.from(safeName, 'utf8');
-      const data = entry.data;
-      const size = data.length;
-      const crc = zlib.crc32(data) >>> 0;
+      const isBuffered = 'data' in entry;
+      const size = isBuffered ? entry.data.length : entry.size;
+      const crc = (isBuffered ? zlib.crc32(entry.data) : entry.crc) >>> 0;
       const { dosTime, dosDate } = toDosTimeDate(entry.mtime ?? new Date());
 
       const projectedOffset = offset + 30 + nameBytes.length + size;
@@ -163,7 +173,21 @@ export async function writeZipToStream(
 
       await writeChunk(output, localHeader, getError);
       await writeChunk(output, nameBytes, getError);
-      await writeChunk(output, data, getError);
+      if (isBuffered) {
+        await writeChunk(output, entry.data, getError);
+      } else {
+        let written = 0;
+        for await (const chunk of entry.chunks()) {
+          written += chunk.length;
+          if (written > size) {
+            throw new Error('Streaming ZIP entry exceeded declared size');
+          }
+          await writeChunk(output, chunk, getError);
+        }
+        if (written !== size) {
+          throw new Error('Streaming ZIP entry byte length mismatch');
+        }
+      }
 
       records.push({ nameBytes, crc, size, offset, dosTime, dosDate });
       offset += localHeader.length + nameBytes.length + size;

@@ -43,6 +43,22 @@ export function composeSignals(
   };
 }
 
+export async function renameWithRetry(src: string, dest: string, maxAttempts = 8): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await fs.rename(src, dest);
+      return;
+    } catch (err) {
+      const code = getErrnoCode(err);
+      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+      if (!transient || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 40 * attempt));
+    }
+  }
+}
+
 /**
  * Atomically writes a buffer or UTF-8 string to filePath by writing to a unique
  * temporary file in the same directory and renaming it into place with retries
@@ -62,20 +78,7 @@ export async function writeFileAtomic(filePath: string, data: Buffer | string): 
       await handle.close();
     }
 
-    const maxAttempts = 8;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        await fs.rename(tmp, filePath);
-        break;
-      } catch (err) {
-        const code = getErrnoCode(err);
-        const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
-        if (!transient || attempt === maxAttempts) {
-          throw err;
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 40 * attempt));
-      }
-    }
+    await renameWithRetry(tmp, filePath);
 
     // Directory fsync makes the rename durable on POSIX; Windows does not allow
     // opening a directory handle, so this is best-effort there.
@@ -139,7 +142,7 @@ export async function quarantineCorruptFile(filePath: string): Promise<string | 
   const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const backupPath = `${filePath}.corrupt.${suffix}`;
   try {
-    await fs.rename(filePath, backupPath);
+    await renameWithRetry(filePath, backupPath);
   } catch (err) {
     console.warn(`Failed to quarantine corrupted file ${filePath}:`, err);
     return null;

@@ -188,13 +188,24 @@ export function App() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const generateAbortRef = useRef<AbortController | null>(null);
   const auditionAbortRef = useRef<AbortController | null>(null);
+  const designVoiceAbortRef = useRef<AbortController | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const headerMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const editorMenuRef = useRef<HTMLDivElement | null>(null);
   const sampleMenuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
   const busyFavoriteIdsRef = useRef(new Set<string>());
   const deletingVoiceIdRef = useRef<string | null>(null);
+  const savingRef = useRef(false);
+  const generatingRef = useRef(false);
+  const auditioningRef = useRef(false);
+  const designingVoiceRef = useRef(false);
+  const updatingAnchorRef = useRef(false);
+  const deletingTakeIdRef = useRef<string | null>(null);
+  const deletedPresetIdsRef = useRef(new Set<string>());
+  const deletedTakeIdsRef = useRef(new Set<string>());
+  const deletedVoiceIdsRef = useRef(new Set<string>());
   const playbackIntentRef = useRef(0);
   const datasetFetchSeqRef = useRef(0);
   const presetMutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -262,6 +273,7 @@ export function App() {
       }
       generateAbortRef.current?.abort();
       auditionAbortRef.current?.abort();
+      designVoiceAbortRef.current?.abort();
     };
   }, []);
 
@@ -299,101 +311,115 @@ export function App() {
     };
   }, [headerMenuOpen, editorMenuOpen, sampleMenuOpen]);
 
-  // Initial load (degrades gracefully if a secondary endpoint fails)
+  // Initial load: fetch each endpoint independently and merge safely so slow
+  // endpoints never wipe unsaved draft edits or clobber concurrent user mutations.
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
-    const mutationsAtLoadStart = localMutationCountRef.current;
-    (async () => {
-      const results = await Promise.allSettled([
-        api.getHealth(controller.signal),
-        api.listPresets(controller.signal),
-        api.listTakes(controller.signal),
-        api.listCustomVoices(controller.signal),
-        api.listDatasetJobs(controller.signal),
-      ]);
-      if (cancelled || controller.signal.aborted) return;
+    const isActive = () => !cancelled && !controller.signal.aborted && isMountedRef.current;
+    const reportStartupError = (label: string, err: unknown) => {
+      if (!isActive() || isAbortError(err)) return;
+      const msg = err instanceof Error ? `${label}: ${err.message}` : `${label}に失敗しました`;
+      setErrorMsg((prev) => prev ?? msg);
+    };
 
-      const [healthRes, presetsRes, takesRes, voicesRes, jobsRes] = results;
-      const errors: string[] = [];
-
-      if (healthRes.status === 'fulfilled') {
-        const health = healthRes.value;
+    void api
+      .getHealth(controller.signal)
+      .then((health) => {
+        if (!isActive()) return;
         setHealthFailed(false);
         setHasApiKey(health.hasApiKey);
         setHasFfmpeg(Boolean(health.hasFfmpeg));
         if (health.models.length > 0) {
           setModels(health.models);
         }
-      } else {
+      })
+      .catch((err) => {
+        if (!isActive() || isAbortError(err)) return;
         setHealthFailed(true);
-        errors.push(
-          healthRes.reason instanceof Error
-            ? `接続確認: ${healthRes.reason.message}`
-            : '接続確認に失敗しました'
-        );
-      }
+        reportStartupError('接続確認', err);
+      });
 
-      const noLocalMutations = localMutationCountRef.current === mutationsAtLoadStart;
-
-      if (presetsRes.status === 'fulfilled') {
-        if (noLocalMutations) {
-          const loadedPresets = presetsRes.value;
-          setPresets(loadedPresets);
-          if (loadedPresets.length > 0) {
-            setActivePresetId(loadedPresets[0].id);
-            setDraft(toDraft(loadedPresets[0]));
-            setTagsInput(loadedPresets[0].tags.join(', '));
+    void api
+      .listPresets(controller.signal)
+      .then((loadedPresets) => {
+        if (!isActive()) return;
+        const filtered = loadedPresets.filter((p) => !deletedPresetIdsRef.current.has(p.id));
+        setPresets((prev) => {
+          if (prev.length === 0) return filtered;
+          const byId = new Map(prev.map((p) => [p.id, p]));
+          const merged = [...prev];
+          for (const p of filtered) {
+            if (!byId.has(p.id)) merged.push(p);
           }
+          return merged;
+        });
+        const untouchedBlankDraft =
+          activePresetIdRef.current === null &&
+          draftSessionRef.current === 0 &&
+          tagsInputRef.current === '' &&
+          JSON.stringify(draftRef.current) === newDraftBaselineJsonRef.current;
+        if (untouchedBlankDraft && filtered.length > 0) {
+          setActivePresetId(filtered[0].id);
+          setDraft(toDraft(filtered[0]));
+          setTagsInput(filtered[0].tags.join(', '));
         }
-      } else {
-        errors.push(
-          presetsRes.reason instanceof Error
-            ? `プリセット読込: ${presetsRes.reason.message}`
-            : 'プリセットの読み込みに失敗しました'
-        );
-      }
+      })
+      .catch((err) => reportStartupError('プリセット読込', err));
 
-      if (takesRes.status === 'fulfilled') {
-        if (noLocalMutations) {
-          const loadedTakes = takesRes.value;
-          setTakes(loadedTakes);
-          if (loadedTakes.length > 0) {
-            setActiveTake(loadedTakes[0]);
+    void api
+      .listTakes(controller.signal)
+      .then((loadedTakes) => {
+        if (!isActive()) return;
+        const filtered = loadedTakes.filter((t) => !deletedTakeIdsRef.current.has(t.id));
+        setTakes((prev) => {
+          if (prev.length === 0) return filtered;
+          const byId = new Map(prev.map((t) => [t.id, t]));
+          const merged = [...prev];
+          for (const t of filtered) {
+            if (!byId.has(t.id)) merged.push(t);
           }
+          return merged.slice(0, 50);
+        });
+        if (playbackIntentRef.current === 0 && filtered.length > 0) {
+          setActiveTake((curr) => curr ?? filtered[0]);
         }
-      } else {
-        errors.push(
-          takesRes.reason instanceof Error
-            ? `履歴読込: ${takesRes.reason.message}`
-            : '生成履歴の読み込みに失敗しました'
-        );
-      }
+      })
+      .catch((err) => reportStartupError('履歴読込', err));
 
-      if (voicesRes.status === 'fulfilled') {
-        setCustomVoices(voicesRes.value);
-      } else {
-        errors.push(
-          voicesRes.reason instanceof Error
-            ? `カスタムボイス取得: ${voicesRes.reason.message}`
-            : 'カスタムボイスの取得に失敗しました'
-        );
-      }
+    void api
+      .listCustomVoices(controller.signal)
+      .then((loadedVoices) => {
+        if (!isActive()) return;
+        const filtered = loadedVoices.filter((v) => !deletedVoiceIdsRef.current.has(v.id));
+        setCustomVoices((prev) => {
+          if (prev.length === 0) return filtered;
+          const byId = new Map(prev.map((v) => [v.id, v]));
+          const merged = [...prev];
+          for (const v of filtered) {
+            if (!byId.has(v.id)) merged.push(v);
+          }
+          return merged;
+        });
+      })
+      .catch((err) => reportStartupError('カスタムボイス取得', err));
 
-      if (jobsRes.status === 'fulfilled') {
-        setDatasetJobs(jobsRes.value);
-      } else {
-        errors.push(
-          jobsRes.reason instanceof Error
-            ? `ジョブ一覧取得: ${jobsRes.reason.message}`
-            : 'データセットジョブの読み込みに失敗しました'
-        );
-      }
+    void api
+      .listDatasetJobs(controller.signal)
+      .then((loadedJobs) => {
+        if (!isActive()) return;
+        setDatasetJobs((prev) => {
+          if (prev.length === 0) return loadedJobs;
+          const byId = new Map(prev.map((j) => [j.id, j]));
+          const merged = [...prev];
+          for (const j of loadedJobs) {
+            if (!byId.has(j.id)) merged.push(j);
+          }
+          return merged;
+        });
+      })
+      .catch((err) => reportStartupError('ジョブ一覧取得', err));
 
-      if (errors.length > 0) {
-        setErrorMsg(errors[0]);
-      }
-    })();
     return () => {
       cancelled = true;
       controller.abort();
@@ -723,7 +749,8 @@ export function App() {
       .filter(Boolean);
 
   const handleSave = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setErrorMsg(null);
     const targetPresetId = activePresetId;
@@ -767,14 +794,18 @@ export function App() {
         }
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '保存に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '保存に失敗しました');
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (isMountedRef.current) setSaving(false);
     }
   };
 
   const handleSaveAsNew = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    savingRef.current = true;
     setEditorMenuOpen(false);
     setSaving(true);
     setErrorMsg(null);
@@ -805,21 +836,26 @@ export function App() {
         showToast(`「${created.name}」として別名保存しました`);
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '別名保存に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '別名保存に失敗しました');
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (isMountedRef.current) setSaving(false);
     }
   };
 
   const handleDeletePreset = async () => {
-    if (!activePreset || saving) return;
+    if (!activePreset || savingRef.current) return;
     setEditorMenuOpen(false);
     if (!window.confirm(`プリセット「${activePreset.name}」を削除しますか？`)) return;
+    savingRef.current = true;
     setSaving(true);
     const deletingId = activePreset.id;
     try {
       await runPresetMutation(async () => {
         await api.deletePreset(deletingId);
+        deletedPresetIdsRef.current.add(deletingId);
         if (!isMountedRef.current) return;
         const next = presetsRef.current.filter((p) => p.id !== deletingId);
         setPresets((prev) => prev.filter((p) => p.id !== deletingId));
@@ -843,9 +879,12 @@ export function App() {
         showToast('プリセットを削除しました');
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '削除に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '削除に失敗しました');
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (isMountedRef.current) setSaving(false);
     }
   };
 
@@ -872,9 +911,10 @@ export function App() {
 
   const handleSetAnchor = async (take: TakeRecord) => {
     const targetPreset = activePreset;
-    if (!targetPreset || !take.fingerprint || updatingAnchor) return;
+    if (!targetPreset || !take.fingerprint || updatingAnchorRef.current) return;
     const fingerprint = take.fingerprint;
     const sessionAtStart = draftSessionRef.current;
+    updatingAnchorRef.current = true;
     setUpdatingAnchor(true);
     try {
       await runPresetMutation(async () => {
@@ -904,16 +944,20 @@ export function App() {
         showToast('このテイクの声質を基準（アンカー）に固定しました');
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'アンカーの保存に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : 'アンカーの保存に失敗しました');
+      }
     } finally {
-      setUpdatingAnchor(false);
+      updatingAnchorRef.current = false;
+      if (isMountedRef.current) setUpdatingAnchor(false);
     }
   };
 
   const handleClearAnchor = async () => {
     const targetPreset = activePreset;
-    if (!targetPreset || updatingAnchor) return;
+    if (!targetPreset || updatingAnchorRef.current) return;
     const sessionAtStart = draftSessionRef.current;
+    updatingAnchorRef.current = true;
     setUpdatingAnchor(true);
     try {
       await runPresetMutation(async () => {
@@ -938,9 +982,12 @@ export function App() {
         showToast('声紋アンカーを解除しました');
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'アンカーの解除に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : 'アンカーの解除に失敗しました');
+      }
     } finally {
-      setUpdatingAnchor(false);
+      updatingAnchorRef.current = false;
+      if (isMountedRef.current) setUpdatingAnchor(false);
     }
   };
 
@@ -1005,11 +1052,13 @@ export function App() {
   };
 
   const handleGenerate = async () => {
-    if (generating) return;
+    if (generatingRef.current) return;
     if (!draft.sampleText.trim()) {
       setErrorMsg('読み上げテキストを入力してください。');
       return;
     }
+    generatingRef.current = true;
+    generateAbortRef.current?.abort();
     const controller = new AbortController();
     generateAbortRef.current = controller;
     auditionAbortRef.current?.abort();
@@ -1037,9 +1086,10 @@ export function App() {
         },
         controller.signal
       );
+      if (!isMountedRef.current) return;
       const take = res.take;
       if (take) {
-        setTakes((prev) => [take, ...prev].slice(0, 50));
+        setTakes((prev) => [take, ...prev.filter((t) => t.id !== take.id)].slice(0, 50));
         if (playbackIntentRef.current === myPlaybackIntent) {
           setPreviewAudio(null);
           setActiveTake(take);
@@ -1047,8 +1097,11 @@ export function App() {
         }
         const driftNote = take.stability?.driftWarning ? ' ⚠ 声質のブレを検知' : '';
         showToast(`音声を生成しました (${take.durationSec.toFixed(1)}秒)${driftNote}`);
+      } else {
+        setErrorMsg('音声生成結果を取得できませんでした。再試行してください。');
       }
     } catch (err) {
+      if (!isMountedRef.current) return;
       if (isAbortError(err)) {
         showToast('生成をキャンセルしました');
       } else {
@@ -1058,7 +1111,8 @@ export function App() {
       if (generateAbortRef.current === controller) {
         generateAbortRef.current = null;
       }
-      setGenerating(false);
+      generatingRef.current = false;
+      if (isMountedRef.current) setGenerating(false);
     }
   };
 
@@ -1067,7 +1121,8 @@ export function App() {
   };
 
   const handleAuditionVoice = async (voiceName: string, label?: string) => {
-    if (auditioningVoice !== null) return;
+    if (auditioningRef.current) return;
+    auditioningRef.current = true;
     auditionAbortRef.current?.abort();
     const controller = new AbortController();
     auditionAbortRef.current = controller;
@@ -1095,7 +1150,12 @@ export function App() {
         },
         controller.signal
       );
-      if (res.preview && !controller.signal.aborted && playbackIntentRef.current === myPlaybackIntent) {
+      if (
+        isMountedRef.current &&
+        res.preview &&
+        !controller.signal.aborted &&
+        playbackIntentRef.current === myPlaybackIntent
+      ) {
         setPreviewAudio({
           audioUrl: res.preview.audioUrl,
           title: `ボイス試聴: ${displayLabel}`,
@@ -1105,14 +1165,15 @@ export function App() {
         setAutoPlayKey((k) => k + 1);
       }
     } catch (err) {
-      if (!isAbortError(err)) {
+      if (isMountedRef.current && !isAbortError(err)) {
         setErrorMsg(err instanceof Error ? err.message : '試聴の生成に失敗しました');
       }
     } finally {
       if (auditionAbortRef.current === controller) {
         auditionAbortRef.current = null;
-        setAuditioningVoice(null);
       }
+      auditioningRef.current = false;
+      if (isMountedRef.current) setAuditioningVoice(null);
     }
   };
 
@@ -1121,18 +1182,26 @@ export function App() {
     prompt: string,
     speakerIndex?: number
   ): Promise<boolean> => {
-    if (designingVoice) return false;
+    if (designingVoiceRef.current) return false;
+    designingVoiceRef.current = true;
+    designVoiceAbortRef.current?.abort();
+    const controller = new AbortController();
+    designVoiceAbortRef.current = controller;
     setDesigningVoice(true);
     setErrorMsg(null);
     const targetPresetId = activePresetIdRef.current;
     const sessionAtStart = draftSessionRef.current;
     try {
-      const res = await api.designVoice({
-        displayName,
-        prompt,
-        model: draft.model.includes('3.8') ? draft.model : 'gemini-3.8-flash-tts',
-        languageCode: 'ja-JP',
-      });
+      const res = await api.designVoice(
+        {
+          displayName,
+          prompt,
+          model: draft.model.includes('3.8') ? draft.model : 'gemini-3.8-flash-tts',
+          languageCode: 'ja-JP',
+        },
+        controller.signal
+      );
+      if (!isMountedRef.current) return false;
       setCustomVoices((prev) => [res.voice, ...prev.filter((v) => v.id !== res.voice.id)]);
       if (
         activePresetIdRef.current === targetPresetId &&
@@ -1163,10 +1232,16 @@ export function App() {
       showToast(`カスタムボイス「${res.voice.displayName}」を作成しました`);
       return true;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'カスタムボイスの作成に失敗しました');
+      if (isMountedRef.current && !isAbortError(err)) {
+        setErrorMsg(err instanceof Error ? err.message : 'カスタムボイスの作成に失敗しました');
+      }
       return false;
     } finally {
-      setDesigningVoice(false);
+      if (designVoiceAbortRef.current === controller) {
+        designVoiceAbortRef.current = null;
+      }
+      designingVoiceRef.current = false;
+      if (isMountedRef.current) setDesigningVoice(false);
     }
   };
 
@@ -1180,6 +1255,8 @@ export function App() {
     setDeletingVoiceId(voiceId);
     try {
       await api.deleteCustomVoice(voiceId);
+      deletedVoiceIdsRef.current.add(voiceId);
+      if (!isMountedRef.current) return;
       setCustomVoices((prev) => prev.filter((v) => v.id !== voiceId));
       setDraft((prev) => ({
         ...prev,
@@ -1190,29 +1267,39 @@ export function App() {
       }));
       showToast('カスタムボイスを削除しました');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'カスタムボイスの削除に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : 'カスタムボイスの削除に失敗しました');
+      }
     } finally {
       if (deletingVoiceIdRef.current === voiceId) {
         deletingVoiceIdRef.current = null;
-        setDeletingVoiceId(null);
+        if (isMountedRef.current) setDeletingVoiceId(null);
       }
     }
   };
 
   const handleDeleteTake = async (id: string) => {
-    if (deletingTakeId !== null) return;
+    if (deletingTakeIdRef.current !== null) return;
+    deletingTakeIdRef.current = id;
     setDeletingTakeId(id);
     try {
       await api.deleteTake(id);
+      deletedTakeIdsRef.current.add(id);
+      if (!isMountedRef.current) return;
       const nextFallback = takesRef.current.filter((t) => t.id !== id)[0] || null;
       setTakes((prev) => prev.filter((t) => t.id !== id));
       setActiveTake((curr) => (curr?.id === id ? nextFallback : curr));
       setCompareAId((curr) => (curr === id ? null : curr));
       setCompareBId((curr) => (curr === id ? null : curr));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '履歴の削除に失敗しました');
+      if (isMountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '履歴の削除に失敗しました');
+      }
     } finally {
-      setDeletingTakeId((curr) => (curr === id ? null : curr));
+      if (deletingTakeIdRef.current === id) {
+        deletingTakeIdRef.current = null;
+        if (isMountedRef.current) setDeletingTakeId((curr) => (curr === id ? null : curr));
+      }
     }
   };
 
@@ -1347,7 +1434,7 @@ export function App() {
         return;
       }
 
-      if (e.key === ' ' && !isMod && !e.altKey && !state.showModal) {
+      if (e.key === ' ' && !isMod && !e.altKey && !e.shiftKey && !state.showModal) {
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName?.toLowerCase();
         const isEditable =
@@ -1471,6 +1558,7 @@ export function App() {
               <span className="model-select-label">モデル</span>
               <select
                 className="model-select"
+                aria-label="TTSモデル"
                 value={draft.model}
                 onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
               >
@@ -1521,6 +1609,7 @@ export function App() {
 
           <div className="menu-anchor" ref={headerMenuRef}>
             <button
+              ref={headerMenuBtnRef}
               type="button"
               className="btn btn-ghost btn-icon"
               onClick={() => setHeaderMenuOpen((v) => !v)}
@@ -1758,6 +1847,7 @@ export function App() {
                   <button
                     type="button"
                     className={draft.mode === 'single' ? 'active' : ''}
+                    aria-pressed={draft.mode === 'single'}
                     onClick={() => handleModeChange('single')}
                   >
                     1話者
@@ -1765,6 +1855,7 @@ export function App() {
                   <button
                     type="button"
                     className={draft.mode === 'multi' ? 'active' : ''}
+                    aria-pressed={draft.mode === 'multi'}
                     onClick={() => handleModeChange('multi')}
                   >
                     2話者対談
@@ -1791,8 +1882,11 @@ export function App() {
                     <div key={speaker.id} className="speaker-box">
                       <div className={proMode ? 'field-grid-2' : ''}>
                         <div>
-                          <label className="field-label">話者{idx + 1} の名前（台本と一致）</label>
+                          <label className="field-label" htmlFor={`speaker-label-${idx}`}>
+                            話者{idx + 1} の名前（台本と一致）
+                          </label>
                           <input
+                            id={`speaker-label-${idx}`}
                             type="text"
                             className="text-input"
                             maxLength={MAX_SPEAKER_LABEL_LENGTH}
@@ -1811,10 +1905,11 @@ export function App() {
                         </div>
                         {proMode && (
                           <div>
-                            <label className="field-label">
+                            <label className="field-label" htmlFor={`speaker-note-${idx}`}>
                               演出メモ <span className="pro-inline-mark">PRO</span>
                             </label>
                             <input
+                              id={`speaker-note-${idx}`}
                               type="text"
                               className="text-input"
                               placeholder="例: 明るく軽快に"
@@ -1923,6 +2018,8 @@ export function App() {
                     <input
                       type="range"
                       className="studio-range has-center"
+                      aria-label="話すテンポ"
+                      aria-valuetext={PACE_LABELS[clampSlider(draft.controls.pace, -2, 2) + 2]}
                       min={-2}
                       max={2}
                       step={1}
@@ -1945,6 +2042,8 @@ export function App() {
                     <input
                       type="range"
                       className="studio-range has-center"
+                      aria-label="声のトーン・明るさ"
+                      aria-valuetext={TONE_LABELS[clampSlider(draft.controls.pitchTone, -2, 2) + 2]}
                       min={-2}
                       max={2}
                       step={1}
@@ -1967,6 +2066,8 @@ export function App() {
                     <input
                       type="range"
                       className="studio-range has-center"
+                      aria-label="声の張り・エネルギー"
+                      aria-valuetext={ENERGY_LABELS[clampSlider(draft.controls.energy, -2, 2) + 2]}
                       min={-2}
                       max={2}
                       step={1}
@@ -1993,6 +2094,8 @@ export function App() {
                         <input
                           type="range"
                           className="studio-range has-center"
+                          aria-label="抑揚・感情の振れ幅"
+                          aria-valuetext={EXPR_LABELS[clampSlider(draft.controls.expressiveness, -2, 2) + 2]}
                           min={-2}
                           max={2}
                           step={1}
@@ -2019,6 +2122,8 @@ export function App() {
                         <input
                           type="range"
                           className="studio-range has-center"
+                          aria-label="マイク距離感・空気感"
+                          aria-valuetext={INTIMACY_LABELS[clampSlider(draft.controls.intimacy, -1, 1) + 1]}
                           min={-1}
                           max={1}
                           step={1}
@@ -2058,6 +2163,7 @@ export function App() {
                       key={opt.id}
                       type="button"
                       className={`chip ${selected ? 'selected' : ''}`}
+                      aria-pressed={selected}
                       onClick={() => toggleEmotion(opt.id)}
                     >
                       {opt.label}
@@ -2291,7 +2397,11 @@ export function App() {
                 )}
               </div>
 
-              {errorMsg && <div className="error-banner">{errorMsg}</div>}
+              {errorMsg && (
+                <div className="error-banner" role="alert">
+                  {errorMsg}
+                </div>
+              )}
             </div>
 
             <div className="studio-player-wrap">
@@ -2404,9 +2514,18 @@ export function App() {
         />
       )}
 
-      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {showShortcuts && (
+        <ShortcutsModal
+          onClose={() => setShowShortcuts(false)}
+          returnFocusTo={headerMenuBtnRef}
+        />
+      )}
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

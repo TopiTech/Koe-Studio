@@ -128,7 +128,11 @@ export function CustomTuningsBar({
   };
 
   return (
-    <div className="custom-tunings-block" aria-label="プリセット固有のカスタムチューニング">
+    <div
+      className="custom-tunings-block"
+      role="region"
+      aria-label="プリセット固有のカスタムチューニング"
+    >
       <div className="custom-tunings-head">
         <span className="custom-tunings-label">
           カスタム設定{tunings.length > 0 ? ` (${tunings.length})` : ''}

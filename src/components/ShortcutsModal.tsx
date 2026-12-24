@@ -1,9 +1,10 @@
 import { Keyboard, X } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { useModalFocusTrap } from './modalFocus';
 
 interface ShortcutsModalProps {
   onClose: () => void;
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }
 
 const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string }> = [
@@ -16,9 +17,9 @@ const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string }> = [
   { keys: ['Esc'], label: '開いているメニュー・ダイアログを閉じる' },
 ];
 
-export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
+export function ShortcutsModal({ onClose, returnFocusTo }: ShortcutsModalProps) {
   const backdropMouseDownRef = useRef(false);
-  const containerRef = useModalFocusTrap<HTMLDivElement>();
+  const containerRef = useModalFocusTrap<HTMLDivElement>(returnFocusTo);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

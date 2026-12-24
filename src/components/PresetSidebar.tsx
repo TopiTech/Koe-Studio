@@ -183,7 +183,12 @@ export function PresetSidebar({
                       <span className="badge badge-accent">{preset.voiceName}</span>
                     )}
                     {preset.stability?.anchorFingerprint && (
-                      <span className="badge badge-subtle" title="声紋アンカー固定済み">
+                      <span
+                        className="badge badge-subtle"
+                        role="img"
+                        aria-label="声紋アンカー固定済み"
+                        title="声紋アンカー固定済み"
+                      >
                         <ShieldCheck size={10} />
                       </span>
                     )}

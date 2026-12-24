@@ -97,12 +97,23 @@ export function sanitizeListText(text: string): string {
     .trim();
 }
 
+export function sanitizeUtteranceId(id: string, fallback = 'utt'): string {
+  const cleaned = String(id ?? '')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^[-]+/, '')
+    .slice(0, 64);
+  if (!cleaned) return fallback;
+  return WINDOWS_RESERVED_NAME_RE.test(cleaned) ? `utt_${cleaned}`.slice(0, 64) : cleaned;
+}
+
 export function buildSbv2EsdList(
   utterances: DatasetUtterance[],
   speakerSlug: string
 ): string {
   const slug = sanitizeSpeakerSlug(speakerSlug);
-  const lines = utterances.map((u) => `raw/${u.id}.wav|${slug}|JP|${sanitizeListText(u.text)}`);
+  const lines = utterances.map(
+    (u) => `raw/${sanitizeUtteranceId(u.id)}.wav|${slug}|JP|${sanitizeListText(u.text)}`
+  );
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
@@ -111,7 +122,9 @@ export function buildGptSovitsTrainList(
   speakerSlug: string
 ): string {
   const slug = sanitizeSpeakerSlug(speakerSlug);
-  const lines = utterances.map((u) => `wavs/${u.id}.wav|${slug}|ja|${sanitizeListText(u.text)}`);
+  const lines = utterances.map(
+    (u) => `wavs/${sanitizeUtteranceId(u.id)}.wav|${slug}|ja|${sanitizeListText(u.text)}`
+  );
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
@@ -141,8 +154,15 @@ for raw in src.read_text(encoding="utf-8").splitlines():
     if len(parts) != 4:
         continue
     rel_path, speaker, lang, text = parts
-    abs_wav = (base_dir / rel_path).as_posix()
-    lines.append(f"{abs_wav}|{speaker}|{lang}|{text}")
+    rel_candidate = Path(rel_path)
+    if rel_candidate.is_absolute():
+        continue
+    abs_wav = (base_dir / rel_candidate).resolve()
+    try:
+        abs_wav.relative_to(base_dir)
+    except ValueError:
+        continue
+    lines.append(f"{abs_wav.as_posix()}|{speaker}|{lang}|{text}")
 
 with open(dst, "w", encoding="utf-8", newline="\\n") as f:
     f.write(("\\n".join(lines) + "\\n") if lines else "")
@@ -151,20 +171,20 @@ print(f"Wrote {len(lines)} lines for speaker '${slug}' -> {dst}")
 }
 
 export function buildPiperMetadataCsv(utterances: DatasetUtterance[]): string {
-  const lines = utterances.map((u) => `${u.id}|${sanitizeListText(u.text)}`);
+  const lines = utterances.map((u) => `${sanitizeUtteranceId(u.id)}|${sanitizeListText(u.text)}`);
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
 export function buildLjspeech3MetadataCsv(utterances: DatasetUtterance[]): string {
   const lines = utterances.map((u) => {
     const t = sanitizeListText(u.text);
-    return `${u.id}|${t}|${t}`;
+    return `${sanitizeUtteranceId(u.id)}|${t}|${t}`;
   });
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
 export function buildCoeiroinkTranscripts(utterances: DatasetUtterance[]): string {
-  const lines = utterances.map((u) => `${u.id}:${sanitizeListText(u.text)}`);
+  const lines = utterances.map((u) => `${sanitizeUtteranceId(u.id)}:${sanitizeListText(u.text)}`);
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
@@ -225,11 +245,19 @@ export function buildDatasetManifest(
       flaggedInExport: flaggedCount,
       totalDurationSec,
     },
-    corpusAttribution: {
-      name: 'ITA Corpus (Inter-field Task Accelerating Corpus)',
-      source: 'https://github.com/mmorise/ita-corpus',
-      license: 'Public Domain (text only)',
-    },
+    corpusAttribution:
+      includedUtterances.some((u) => u.subset !== 'custom') ||
+      (includedUtterances.length === 0 && job.options.corpusPreset !== 'custom')
+        ? {
+            name: 'ITA Corpus (Inter-field Task Accelerating Corpus)',
+            source: 'https://github.com/mmorise/ita-corpus',
+            license: 'Public Domain (text only)',
+          }
+        : {
+            name: 'Custom User Corpus',
+            source: 'user-provided',
+            license: 'User-provided',
+          },
     termsNotice:
       'Gemini API Additional Terms of Service restrict using the Services to develop models that compete with Gemini API / Google AI Studio.',
     utterances: includedUtterances.map((u) => ({
@@ -349,10 +377,14 @@ export function buildDatasetReadme(
     '- near_silent : 音量が極端に小さい／無音',
     '- clipping    : 音割れ（クリッピング）率が高い',
     '',
-    '--- コーパス出典 ---',
-    'ITA Corpus (Inter-field Task Accelerating Corpus)',
-    'https://github.com/mmorise/ita-corpus (Public Domain / テキストのみ)',
-    '',
+    ...(job.options.corpusPreset !== 'custom'
+      ? [
+          '--- コーパス出典 ---',
+          'ITA Corpus (Inter-field Task Accelerating Corpus)',
+          'https://github.com/mmorise/ita-corpus (Public Domain / テキストのみ)',
+          '',
+        ]
+      : ['--- コーパス出典 ---', 'ユーザー独自のカスタム台本', '']),
     '--- 利用規約上の注意 ---',
     'Gemini API 追加利用規約には「Gemini API や Google AI Studio と競合するモデルの開発に本サービスを使用してはならない」という制限があります。',
     '生成データの利用・モデル学習・配布が規約に適合するかの最終判断は利用者ご自身で行ってください。',

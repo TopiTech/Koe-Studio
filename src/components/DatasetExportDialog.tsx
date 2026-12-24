@@ -137,6 +137,13 @@ export function DatasetExportDialog({
     );
   };
 
+  const customTextRef = useRef(customText);
+  customTextRef.current = customText;
+  const corpusPresetRef = useRef(corpusPreset);
+  corpusPresetRef.current = corpusPreset;
+
+  const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).length;
+
   const handleLoadTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -154,12 +161,14 @@ export function DatasetExportDialog({
         setError('テキストファイルが空です。');
         return;
       }
-      if (customText.length + trimmedText.length > MAX_CUSTOM_TXT_BYTES) {
+      const currentText = customTextRef.current;
+      const nextText = currentText.trim() ? `${currentText.trim()}\n${trimmedText}` : trimmedText;
+      if (utf8ByteLength(nextText) > MAX_CUSTOM_TXT_BYTES) {
         setError('独自台本の合計サイズが上限（2MB）を超えました。');
         return;
       }
-      setCustomText((prev) => (prev.trim() ? `${prev.trim()}\n${trimmedText}` : trimmedText));
-      if (corpusPreset !== 'custom') {
+      setCustomText(nextText);
+      if (corpusPresetRef.current !== 'custom') {
         setAppendCustom(true);
       }
       setError(null);
@@ -206,6 +215,14 @@ export function DatasetExportDialog({
     if (effectiveEntries.length === 0) {
       submittingRef.current = false;
       setError('読み上げる台本が0件です。');
+      return;
+    }
+    if (
+      (corpusPreset === 'custom' || appendCustom) &&
+      utf8ByteLength(customText) > MAX_CUSTOM_TXT_BYTES
+    ) {
+      submittingRef.current = false;
+      setError('独自台本の合計サイズが上限（2MB）を超えました。');
       return;
     }
 
@@ -427,10 +444,19 @@ export function DatasetExportDialog({
               {(corpusPreset === 'custom' || appendCustom) && (
                 <textarea
                   className="text-area mono"
+                  aria-label="独自台本テキスト"
                   rows={4}
                   placeholder={'CUSTOM_001:こんにちは、よろしくお願いします。\n今日もいい天気ですね。'}
                   value={customText}
-                  onChange={(e) => setCustomText(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    if (utf8ByteLength(nextVal) > MAX_CUSTOM_TXT_BYTES) {
+                      setError('独自台本の合計サイズが上限（2MB）を超えました。');
+                      return;
+                    }
+                    setError(null);
+                    setCustomText(nextVal);
+                  }}
                 />
               )}
             </div>
@@ -441,6 +467,7 @@ export function DatasetExportDialog({
               type="button"
               className="btn btn-ghost btn-sm"
               style={{ paddingLeft: 0 }}
+              aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
             >
               {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}

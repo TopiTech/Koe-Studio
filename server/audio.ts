@@ -93,7 +93,7 @@ function inspectWavBuffer(buf: Buffer): NormalizedWav {
     const chunkSize = buf.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
 
-    if (chunkId === 'fmt ' && dataStart + 16 <= limit) {
+    if (chunkId === 'fmt ' && !foundFmt && chunkSize >= 16 && dataStart + 16 <= limit) {
       channels = buf.readUInt16LE(dataStart + 2) || 1;
       sampleRate = buf.readUInt32LE(dataStart + 4) || 24000;
       bitDepth = buf.readUInt16LE(dataStart + 14) || 16;
@@ -214,7 +214,7 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
     const chunkSize = wavBuffer.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
 
-    if (chunkId === 'fmt ' && dataStart + 16 <= limit) {
+    if (chunkId === 'fmt ' && !foundFmt && chunkSize >= 16 && dataStart + 16 <= limit) {
       audioFormat = wavBuffer.readUInt16LE(dataStart);
       channels = wavBuffer.readUInt16LE(dataStart + 2) || 1;
       sampleRate = wavBuffer.readUInt32LE(dataStart + 4) || 24000;
@@ -236,6 +236,9 @@ export function extractPcmFromWav(wavBuffer: Buffer): ExtractedWav {
     offset = nextOffset;
   }
 
+  if (!foundFmt) {
+    throw new Error('WAV に fmt チャンクが見つかりません。');
+  }
   if (!pcm) {
     throw new Error('WAV 内に data チャンクが見つかりませんでした。');
   }
@@ -594,6 +597,7 @@ export async function resampleWavWithFfmpeg(
   const rawOut = await new Promise<Buffer>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     let clearEscalation: (() => void) | undefined;
     let pendingError: Error | null = null;
 
@@ -625,6 +629,7 @@ export async function resampleWavWithFfmpeg(
 
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(fallbackTimer);
       clearEscalation?.();
       signal?.removeEventListener('abort', onAbort);
     };
@@ -638,13 +643,13 @@ export async function resampleWavWithFfmpeg(
     };
 
     const terminate = (err: Error) => {
+      if (settled || pendingError) return;
       pendingError = err;
       clearEscalation = killChildWithEscalation(child);
       // Reject only after the child closes so no ffmpeg process or pipe is orphaned.
-      const fallback = setTimeout(() => finish(err), 2000);
-      fallback.unref();
+      fallbackTimer = setTimeout(() => finish(err), 2000);
+      fallbackTimer.unref();
       child.once('close', () => {
-        clearTimeout(fallback);
         finish(err);
       });
     };

@@ -5,6 +5,7 @@ import {
   isSpeakerLabelValid,
   MAX_SPEAKER_LABEL_LENGTH,
   resolveSpeakerName,
+  resolveSpeakerNames,
   resolveStabilityRuntime,
   sanitizeSpeakerLabel,
 } from './stability';
@@ -13,6 +14,7 @@ export {
   isSpeakerLabelValid,
   MAX_SPEAKER_LABEL_LENGTH,
   resolveSpeakerName,
+  resolveSpeakerNames,
   sanitizeSpeakerLabel,
 };
 import type { SpeakerMode, SpeakerSlot, StabilitySettings, VoiceControls } from './types';
@@ -130,9 +132,7 @@ export interface ParsedDialogueLine {
  * Continuation lines without a speaker prefix attach to the previous speaker (or first speaker).
  */
 export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): ParsedDialogueLine[] {
-  const validLabels = (Array.isArray(speakers) ? speakers : []).map((s, i) =>
-    resolveSpeakerName(s, i)
-  );
+  const validLabels = resolveSpeakerNames(Array.isArray(speakers) ? speakers : []);
   const fallbackSpeaker = validLabels[0] || 'Speaker1';
   const hasConfiguredSpeakers = validLabels.length > 0;
   const lines = script
@@ -144,7 +144,7 @@ export function parseDialogueScript(script: string, speakers: SpeakerSlot[]): Pa
   const result: ParsedDialogueLine[] = [];
 
   for (const line of lines) {
-    const match = line.match(/^([^:：]{1,32})[:：]\s*(.+)$/);
+    const match = line.match(/^([^:：]{1,32}?)\s*[:：]\s*(.+)$/);
     let matchedLabel: string | undefined;
     let dialogueText = '';
 
@@ -261,9 +261,9 @@ export function buildGeminiTtsPayload(params: {
   let contents: CompiledGeminiPayload['contents'];
   let speechConfig: Record<string, unknown>;
 
-  if (params.mode === 'multi' && params.speakers.length >= 2) {
+  if (params.mode === 'multi' && Array.isArray(params.speakers) && params.speakers.length >= 2) {
     const activeSpeakers = params.speakers.slice(0, 2);
-    const speakerNames = activeSpeakers.map((s, i) => resolveSpeakerName(s, i));
+    const speakerNames = resolveSpeakerNames(activeSpeakers);
     speechConfig = {
       multiSpeakerVoiceConfig: {
         speakerVoiceConfigs: activeSpeakers.map((s, i) => ({

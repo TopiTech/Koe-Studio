@@ -126,7 +126,8 @@ export function ProStudioPanel({
     const values: number[] = [];
     if (currentFingerprint) values.push(...currentFingerprint.bandEnergies);
     if (overlayFingerprint) values.push(...overlayFingerprint.bandEnergies);
-    return Math.max(0.18, ...values);
+    const finiteValues = values.filter(Number.isFinite);
+    return Math.max(0.18, ...finiteValues);
   }, [currentFingerprint, overlayFingerprint]);
 
   const copyText = async (text: string, key: 'style' | 'json', label: string) => {
@@ -139,11 +140,13 @@ export function ProStudioPanel({
       }
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
-        setCopiedKey(null);
+        if (isMountedRef.current) setCopiedKey(null);
       }, 1800);
       onToast(`${label}をコピーしました`);
     } catch {
-      onToast('クリップボードへのコピーに失敗しました');
+      if (isMountedRef.current) {
+        onToast('クリップボードへのコピーに失敗しました');
+      }
     }
   };
 
@@ -160,21 +163,46 @@ export function ProStudioPanel({
     activeDrift !== null ? Math.min(100, Math.round((activeDrift / 0.6) * 100)) : 0;
   const thresholdPct = Math.min(100, Math.round((stability.maxDrift / 0.6) * 100));
 
+  const tabOrder: Array<'stability' | 'prompt' | 'fingerprint'> = [
+    'stability',
+    'prompt',
+    'fingerprint',
+  ];
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = tabOrder.indexOf(tab);
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabOrder.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabOrder.length - 1;
+    else return;
+    e.preventDefault();
+    const nextTab = tabOrder[nextIdx];
+    setTab(nextTab);
+    document.getElementById(`pro-tab-${nextTab}`)?.focus();
+  };
+
   return (
-    <div className="pro-console" aria-label="プロモード詳細コンソール">
+    <section className="pro-console" aria-label="プロモード詳細コンソール">
       <div className="pro-console-head">
         <div className="pro-console-title-wrap">
           <span className="pro-tag">PRO</span>
           <span className="pro-console-title">詳細コンソール</span>
         </div>
 
-        <div className="pro-tabs" role="tablist" aria-label="プロ詳細タブ">
+        <div
+          className="pro-tabs"
+          role="tablist"
+          aria-label="プロ詳細タブ"
+          onKeyDown={handleTabKeyDown}
+        >
           <button
             type="button"
             role="tab"
             id="pro-tab-stability"
             aria-controls="pro-tabpanel-stability"
             aria-selected={tab === 'stability'}
+            tabIndex={tab === 'stability' ? 0 : -1}
             className={`pro-tab ${tab === 'stability' ? 'active' : ''}`}
             onClick={() => setTab('stability')}
           >
@@ -187,6 +215,7 @@ export function ProStudioPanel({
             id="pro-tab-prompt"
             aria-controls="pro-tabpanel-prompt"
             aria-selected={tab === 'prompt'}
+            tabIndex={tab === 'prompt' ? 0 : -1}
             className={`pro-tab ${tab === 'prompt' ? 'active' : ''}`}
             onClick={() => setTab('prompt')}
           >
@@ -199,6 +228,7 @@ export function ProStudioPanel({
             id="pro-tab-fingerprint"
             aria-controls="pro-tabpanel-fingerprint"
             aria-selected={tab === 'fingerprint'}
+            tabIndex={tab === 'fingerprint' ? 0 : -1}
             className={`pro-tab ${tab === 'fingerprint' ? 'active' : ''}`}
             onClick={() => setTab('fingerprint')}
           >
@@ -242,6 +272,7 @@ export function ProStudioPanel({
                   <input
                     type="range"
                     className="studio-range"
+                    aria-label="Temperature（表現のゆらぎ）"
                     min={0}
                     max={2}
                     step={0.05}
@@ -374,6 +405,7 @@ export function ProStudioPanel({
                     <input
                       type="range"
                       className="studio-range"
+                      aria-label="Temperature 上限"
                       min={0}
                       max={1}
                       step={0.05}
@@ -427,6 +459,7 @@ export function ProStudioPanel({
                     <input
                       type="range"
                       className="studio-range"
+                      aria-label="許容ドリフトしきい値"
                       min={0.1}
                       max={0.6}
                       step={0.01}
@@ -502,6 +535,7 @@ export function ProStudioPanel({
                 <>
                   <textarea
                     className="text-area mono"
+                    aria-label="演出プロンプト手動上書き"
                     style={{ minHeight: 84, fontSize: 12 }}
                     value={manualStyleOverride}
                     onChange={(e) => onChangeManualOverride(true, e.target.value)}
@@ -679,6 +713,6 @@ export function ProStudioPanel({
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 }

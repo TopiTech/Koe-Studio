@@ -100,19 +100,30 @@ export function VoicePicker({
     });
   }, [category, query]);
 
+  const creatingRef = useRef(false);
+  const deletingRef = useRef(false);
+
   const handleCreateSubmit = async () => {
-    if (!newPrompt.trim() || designingVoice) return;
-    const ok = await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
-    if (!ok || !isMountedRef.current) return;
-    setNewName('');
-    setNewPrompt('');
-    setShowCreator(false);
-    setCategory('custom');
+    if (!newPrompt.trim() || designingVoice || creatingRef.current) return;
+    creatingRef.current = true;
+    try {
+      const ok = await onDesignVoice(newName.trim() || 'オリジナルボイス', newPrompt.trim());
+      if (!ok || !isMountedRef.current) return;
+      setNewName('');
+      setNewPrompt('');
+      setShowCreator(false);
+      setCategory('custom');
+    } finally {
+      creatingRef.current = false;
+    }
   };
 
   const handleDeleteClick = (voiceId: string) => {
-    if (deletingVoiceId !== null) return;
-    void onDeleteCustomVoice(voiceId);
+    if (deletingVoiceId !== null || deletingRef.current) return;
+    deletingRef.current = true;
+    void Promise.resolve(onDeleteCustomVoice(voiceId)).finally(() => {
+      deletingRef.current = false;
+    });
   };
 
   return (
@@ -168,6 +179,7 @@ export function VoicePicker({
           <button
             type="button"
             className="btn btn-sm"
+            aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
@@ -184,6 +196,7 @@ export function VoicePicker({
               <input
                 type="text"
                 className="text-input search-input"
+                aria-label="声の名前・特徴で検索"
                 placeholder="声の名前・特徴で検索 (例: Kore, 優しい, ハスキー)"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -192,6 +205,7 @@ export function VoicePicker({
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              aria-expanded={showCreator}
               onClick={() => setShowCreator((v) => !v)}
             >
               <Sparkles size={13} />
@@ -207,15 +221,19 @@ export function VoicePicker({
               <input
                 type="text"
                 className="text-input"
+                aria-label="カスタムボイスの表示名"
                 placeholder="ボイスの表示名（例: オリジナルナレーター）"
                 value={newName}
+                disabled={designingVoice}
                 onChange={(e) => setNewName(e.target.value)}
               />
               <textarea
                 className="text-area"
+                aria-label="カスタムボイスの声質プロンプト"
                 style={{ minHeight: 62 }}
                 placeholder="声質・トーン・話し方を英語または日本語で記述（例: A cool, poised, ladylike Japanese female voice with a clear mid-low timbre... ※未成年年齢の数字指定は避けてください）"
                 value={newPrompt}
+                disabled={designingVoice}
                 onChange={(e) => setNewPrompt(e.target.value)}
               />
               <div className="voice-creator-actions">
@@ -348,6 +366,13 @@ export function VoicePicker({
                 </div>
               );
             })}
+            {(category === 'all' || category === 'custom' ? filteredCustomVoices.length : 0) +
+              filteredPrebuiltVoices.length ===
+              0 && (
+              <div className="section-hint" style={{ gridColumn: '1 / -1', padding: '10px 4px' }}>
+                条件に一致するボイスが見つかりません。
+              </div>
+            )}
           </div>
         </div>
       )}

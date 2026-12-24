@@ -75,7 +75,7 @@ export function DatasetJobsPanel({
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
   const busySetRef = useRef(new Set<string>());
   const downloadingSetRef = useRef(new Set<string>());
-  const revokeTimersRef = useRef(new Set<number>());
+  const downloadControllersRef = useRef(new Set<AbortController>());
   const isMountedRef = useRef(true);
   const detailsRef = useRef(details);
   detailsRef.current = details;
@@ -86,10 +86,10 @@ export function DatasetJobsPanel({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      for (const id of revokeTimersRef.current) {
-        window.clearTimeout(id);
+      for (const controller of downloadControllersRef.current) {
+        controller.abort();
       }
-      revokeTimersRef.current.clear();
+      downloadControllersRef.current.clear();
     };
   }, []);
 
@@ -201,6 +201,7 @@ export function DatasetJobsPanel({
     if (formats.length === 0 || downloadingSetRef.current.has(job.id)) return;
     downloadingSetRef.current.add(job.id);
     const controller = new AbortController();
+    downloadControllersRef.current.add(controller);
     const timeoutId = window.setTimeout(() => controller.abort(), 10 * 60 * 1000);
     setDownloadingIds((prev) => ({ ...prev, [job.id]: true }));
     try {
@@ -241,6 +242,7 @@ export function DatasetJobsPanel({
       }
 
       const blob = await res.blob();
+      if (!isMountedRef.current || controller.signal.aborted) return;
       let filename = `${job.options.speakerSlug}.zip`;
       const disposition = res.headers.get('content-disposition') || '';
       const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
@@ -263,11 +265,10 @@ export function DatasetJobsPanel({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      const timerId = window.setTimeout(() => {
-        revokeTimersRef.current.delete(timerId);
+      // Always let revocation run (never cancel on unmount) so the Blob is never leaked.
+      window.setTimeout(() => {
         URL.revokeObjectURL(objectUrl);
       }, 1000);
-      revokeTimersRef.current.add(timerId);
       if (isMountedRef.current) {
         onToast(`データセット ZIP（${filename}）をダウンロードしました`);
       }
@@ -284,6 +285,7 @@ export function DatasetJobsPanel({
       }
     } finally {
       window.clearTimeout(timeoutId);
+      downloadControllersRef.current.delete(controller);
       downloadingSetRef.current.delete(job.id);
       if (isMountedRef.current) {
         setDownloadingIds((prev) => {

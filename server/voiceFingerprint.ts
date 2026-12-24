@@ -151,11 +151,12 @@ export function computeVoiceFingerprint(wavBuffer: Buffer): VoiceFingerprint {
   const im = new Float64Array(fftSize);
   let analyzedFrames = 0;
   const maxSpectralOffset = activeEnd - fftSize;
+  const spectralSpan = maxSpectralOffset - activeStart;
   const spectralStride =
-    maxSpectralOffset > hop
+    spectralSpan > hop
       ? Math.max(
           hop,
-          Math.floor(maxSpectralOffset / Math.max(1, MAX_ANALYZED_SPECTRAL_FRAMES - 1))
+          Math.floor(spectralSpan / Math.max(1, MAX_ANALYZED_SPECTRAL_FRAMES - 1))
         )
       : hop;
   for (let offset = activeStart; offset <= maxSpectralOffset; offset += spectralStride) {

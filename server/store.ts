@@ -166,9 +166,18 @@ function sanitizeControls(value: unknown, base: VoiceControls): VoiceControls {
         ? clampSlider(value.intimacy, -1, 1)
         : clampSlider(base.intimacy, -1, 1),
     emotions,
-    role: sanitizeBoundedText(value.role, MAX_NAME_LENGTH) || base.role,
-    accent: sanitizeBoundedText(value.accent, MAX_TEXT_FIELD_LENGTH),
-    customStyle: sanitizeBoundedText(value.customStyle, MAX_TEXT_FIELD_LENGTH),
+    role:
+      typeof value.role === 'string'
+        ? sanitizeBoundedText(value.role, MAX_NAME_LENGTH)
+        : base.role,
+    accent:
+      typeof value.accent === 'string'
+        ? sanitizeBoundedText(value.accent, MAX_TEXT_FIELD_LENGTH)
+        : base.accent,
+    customStyle:
+      typeof value.customStyle === 'string'
+        ? sanitizeBoundedText(value.customStyle, MAX_TEXT_FIELD_LENGTH)
+        : base.customStyle,
   };
 }
 
@@ -619,23 +628,23 @@ export class LocalStore {
         id: existing.id,
         name:
           typeof patch.name === 'string' && patch.name.trim()
-            ? patch.name.trim()
+            ? sanitizeBoundedText(patch.name, MAX_NAME_LENGTH)
             : existing.name,
         description:
           typeof patch.description === 'string'
-            ? patch.description.trim()
+            ? sanitizeBoundedText(patch.description, MAX_DESCRIPTION_LENGTH)
             : existing.description,
         tags: patch.tags !== undefined ? sanitizeTags(patch.tags, existing.tags) : [...existing.tags],
         favorite: typeof patch.favorite === 'boolean' ? patch.favorite : existing.favorite,
         model:
           typeof patch.model === 'string' && patch.model.trim()
-            ? patch.model.trim()
+            ? sanitizeBoundedText(patch.model, MAX_NAME_LENGTH)
             : existing.model,
         mode:
           patch.mode === 'multi' || patch.mode === 'single' ? patch.mode : existing.mode,
         voiceName:
           typeof patch.voiceName === 'string' && patch.voiceName.trim()
-            ? patch.voiceName.trim()
+            ? sanitizeBoundedText(patch.voiceName, MAX_NAME_LENGTH)
             : existing.voiceName,
         speakers:
           patch.speakers !== undefined
@@ -659,10 +668,12 @@ export class LocalStore {
             : existing.useManualStyleOverride,
         manualStyleOverride:
           typeof patch.manualStyleOverride === 'string'
-            ? patch.manualStyleOverride
+            ? patch.manualStyleOverride.slice(0, MAX_TEXT_FIELD_LENGTH)
             : existing.manualStyleOverride,
         sampleText:
-          typeof patch.sampleText === 'string' ? patch.sampleText : existing.sampleText,
+          typeof patch.sampleText === 'string'
+            ? patch.sampleText.slice(0, MAX_SAMPLE_TEXT_LENGTH)
+            : existing.sampleText,
         stability:
           patch.stability !== undefined
             ? sanitizeStability(patch.stability, existing.stability)
@@ -697,6 +708,11 @@ export class LocalStore {
       const stored = await this.readPresetsUnlocked();
       if (replace && incoming.length > MAX_PRESETS) {
         throw new StoreValidationError(`インポート件数の上限（${MAX_PRESETS}件）を超えています。`);
+      }
+      if (!replace && stored.length + incoming.length > MAX_PRESETS) {
+        throw new StoreValidationError(
+          `既存プリセット（${stored.length}件）と合わせた保存上限（${MAX_PRESETS}件）を超えています。`
+        );
       }
       const existing = replace ? [] : stored;
       const existingIds = new Set(replace ? [] : existing.map((p) => p.id));

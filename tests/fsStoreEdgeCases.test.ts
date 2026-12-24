@@ -7,8 +7,8 @@ import {
   quarantineCorruptFile,
   writeFileAtomic,
 } from '../server/fsUtil';
-import { LocalStore } from '../server/store';
-import { wrapPcmAsWav } from '../server/audio';
+import { LocalStore, StoreValidationError } from '../server/store';
+import { extractPcmFromWav, wrapPcmAsWav } from '../server/audio';
 import { removeTempDirs } from './testHelpers';
 
 const makeTake = (id: string) => ({
@@ -156,5 +156,59 @@ describe('LocalStore edge cases', () => {
     expect(created.description.length).toBe(2000);
     expect(created.tags.length).toBe(20);
     expect(created.sampleText.length).toBe(100000);
+
+    // updatePreset enforces the same length bounds, preserves omitted accent/customStyle, and allows clearing role
+    const withFields = await store.updatePreset(created.id, {
+      controls: {
+        ...created.controls,
+        role: 'narrator',
+        accent: '関西風',
+        customStyle: '落ち着いた声',
+      },
+    });
+    expect(withFields?.controls.role).toBe('narrator');
+    expect(withFields?.controls.accent).toBe('関西風');
+
+    const clearedRole = await store.updatePreset(created.id, {
+      name: 'Z'.repeat(500),
+      description: 'Y'.repeat(5000),
+      sampleText: 'X'.repeat(200000),
+      controls: { role: '' } as unknown as typeof created.controls,
+    });
+    expect(clearedRole?.name.length).toBe(120);
+    expect(clearedRole?.description.length).toBe(2000);
+    expect(clearedRole?.sampleText.length).toBe(100000);
+    expect(clearedRole?.controls.role).toBe('');
+    expect(clearedRole?.controls.accent).toBe('関西風');
+    expect(clearedRole?.controls.customStyle).toBe('落ち着いた声');
+
+    // Non-replace import rejects overflow beyond MAX_PRESETS (500) instead of silently dropping existing presets
+    const existingCount = (await store.listPresets()).length;
+    const tooMany = Array.from({ length: 500 - existingCount + 1 }, (_, i) => ({
+      name: `Overflow ${i}`,
+    }));
+    await expect(store.importPresets(tooMany, false)).rejects.toBeInstanceOf(StoreValidationError);
+  });
+
+  it('rejects WAV buffers with missing or truncated fmt chunks', () => {
+    // WAV (>=44 bytes) with only a data chunk and no fmt chunk
+    const dataOnly = Buffer.alloc(12 + 8 + 32);
+    dataOnly.write('RIFF', 0, 'ascii');
+    dataOnly.writeUInt32LE(dataOnly.length - 8, 4);
+    dataOnly.write('WAVE', 8, 'ascii');
+    dataOnly.write('data', 12, 'ascii');
+    dataOnly.writeUInt32LE(32, 16);
+    expect(() => extractPcmFromWav(dataOnly)).toThrow(/fmt/);
+
+    // WAV (>=44 bytes) with a truncated fmt chunk (size 4) followed by a data chunk
+    const truncFmt = Buffer.alloc(12 + 12 + 8 + 24);
+    truncFmt.write('RIFF', 0, 'ascii');
+    truncFmt.writeUInt32LE(truncFmt.length - 8, 4);
+    truncFmt.write('WAVE', 8, 'ascii');
+    truncFmt.write('fmt ', 12, 'ascii');
+    truncFmt.writeUInt32LE(4, 16);
+    truncFmt.write('data', 24, 'ascii');
+    truncFmt.writeUInt32LE(24, 28);
+    expect(() => extractPcmFromWav(truncFmt)).toThrow(/fmt/);
   });
 });
